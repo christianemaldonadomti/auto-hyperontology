@@ -53,7 +53,9 @@ def greedy_token_bounded_chunk(
 
 
 def sanitize_json_payload(raw_response: str) -> Dict[str, Any]:
-    cleaned = raw_response.strip()
+    # Strip reasoning blocks (<think>...</think> and Ollama "Thinking... ...done thinking.")
+    cleaned = re.sub(r"<think>[\s\S]*?</think>", "", raw_response, flags=re.IGNORECASE)
+    cleaned = re.sub(r"Thinking\.\.\.[\s\S]*?(?:\.\.\.)?done thinking\.?", "", cleaned, flags=re.IGNORECASE).strip()
     match = re.search(r"```(?:json)?\s*([\s\S]*?)\s*```", cleaned)
     if match:
         cleaned = match.group(1).strip()

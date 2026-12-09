@@ -303,20 +303,49 @@ class ProtoAGIReasoner:
         active_nodes_dicts: List[Dict[str, Any]] = []
         active_edges_dicts: List[Dict[str, Any]] = []
 
-        def _include_node(nid: str):
-            if nid not in node_ids_in_context:
-                n_obj = self.hyper.get_node(nid)
-                if n_obj:
-                    node_ids_in_context.append(nid)
-                    active_nodes_dicts.append(n_obj.to_slice_dict())
-
-        for sid in sorted(seed_node_ids):
-            _include_node(sid)
+        budget = self.token_budget if (self.token_budget and self.token_budget > 0) else None
+        used_tokens = 80
+        edge_node_order: List[str] = []
 
         for edge in selected_edges:
-            active_edges_dicts.append(edge.to_slice_dict())
+            ed = edge.to_slice_dict(compact=(budget is not None))
+            if budget is not None:
+                ed.pop("ordinal_slots", None)
+                ed.pop("crt_key", None)
+                e_tok = estimate_bpe_tokens(json.dumps(ed, ensure_ascii=False))
+                if active_edges_dicts and (used_tokens + e_tok) > int(budget * 0.55):
+                    continue
+                used_tokens += e_tok
+            active_edges_dicts.append(ed)
             for conn_id in edge.nodes:
-                _include_node(conn_id)
+                if conn_id not in edge_node_order:
+                    edge_node_order.append(conn_id)
+
+        # Prioritize nodes connected by selected edges first, then seed nodes
+        candidate_nids = list(edge_node_order)
+        for sid in sorted(seed_node_ids):
+            if sid not in candidate_nids:
+                candidate_nids.append(sid)
+
+        for nid in candidate_nids:
+            if nid in node_ids_in_context:
+                continue
+            n_obj = self.hyper.get_node(nid)
+            if not n_obj:
+                continue
+            is_peripheral = (nid not in seed_node_ids) and self.prune_peripheral_attributes and self.use_mtt_4layer
+            compact_flag = is_peripheral or (budget is not None and used_tokens > int(budget * 0.65))
+            nd = n_obj.to_slice_dict(compact=compact_flag)
+            if budget is not None:
+                n_tok = estimate_bpe_tokens(json.dumps(nd, ensure_ascii=False))
+                if active_nodes_dicts and (used_tokens + n_tok) > budget:
+                    nd = n_obj.to_slice_dict(compact=True)
+                    n_tok = estimate_bpe_tokens(json.dumps(nd, ensure_ascii=False))
+                    if (used_tokens + n_tok) > budget:
+                        continue
+                used_tokens += n_tok
+            node_ids_in_context.append(nid)
+            active_nodes_dicts.append(nd)
 
         current_graph_slice = {
             "nodes": active_nodes_dicts,

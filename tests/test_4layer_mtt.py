@@ -186,5 +186,19 @@ class TestFourLayerMTTArchitecture(unittest.TestCase):
             self.assertTrue(st["mtt_4layer_stats"]["crt_verification"]["all_valid"])
 
 
+    def test_thinking_block_stripping_and_strict_token_budget(self):
+        from auto_hyperontology.extractor import sanitize_json_payload
+        raw_ollama = 'Thinking...\nAnalyzing biomedical abstract...\n...done thinking.\n{"nodes": [{"id": "n1"}], "hyperedges": []}'
+        parsed = sanitize_json_payload(raw_ollama)
+        self.assertEqual(len(parsed["nodes"]), 1)
+        self.assertEqual(parsed["nodes"][0]["id"], "n1")
+
+        biol_path = os.path.join(os.path.dirname(__file__), "..", "examples", "biol1.json")
+        if os.path.exists(biol_path):
+            rag = HyperRAG.load(biol_path, use_mtt_4layer=True, token_budget=600)
+            res = rag.query("How do biological systems, DNA, cells, and evolution interact?", max_edges=6)
+            self.assertLessEqual(res.metrics.context_tokens_used, 650)
+
+
 if __name__ == "__main__":
     unittest.main()
