@@ -1,9 +1,8 @@
 """
 Auto-Hyperontology: Semantic Extraction Pipeline & Ollama LLM Client
-Upgraded to extract the rich Proto-AGI v4.0 (`biol1.json`) hyperontology schema:
-- Nodes with `id`, `name`, `categories`, `labels`, and rich `attributes` (definitional_note,
-  mechanisms, examples, conditions, sources, quantitative findings).
-- Hyperedges with `id`, `type`, `relation`, `connects`, `constraints`, and `notes`.
+Grounded in Set Theory H = (X, E) and Basic Formal Ontology (BFO) categories.
+All defaults use standard localhost endpoints and generic model identifiers.
+Private tunnel endpoints and custom models must be provided via environment variables (.env).
 """
 
 import json
@@ -12,6 +11,7 @@ import requests
 import uuid
 from typing import List, Dict, Any, Optional
 from auto_hyperontology.core import HyperNode, HyperEdge, BoundaryNode, Hyperontology, normalize_list_str
+from auto_hyperontology.mtt_layers import LexicalFunctionCanonicalizer, extract_sngrams
 
 
 def estimate_bpe_tokens(text: str) -> int:
@@ -53,7 +53,9 @@ def greedy_token_bounded_chunk(
 
 
 def sanitize_json_payload(raw_response: str) -> Dict[str, Any]:
-    cleaned = raw_response.strip()
+    # Strip reasoning blocks (<think>...</think> and Ollama "Thinking... ...done thinking.")
+    cleaned = re.sub(r"<think>[\s\S]*?</think>", "", raw_response, flags=re.IGNORECASE)
+    cleaned = re.sub(r"Thinking\.\.\.[\s\S]*?(?:\.\.\.)?done thinking\.?", "", cleaned, flags=re.IGNORECASE).strip()
     match = re.search(r"```(?:json)?\s*([\s\S]*?)\s*```", cleaned)
     if match:
         cleaned = match.group(1).strip()
@@ -76,13 +78,13 @@ def sanitize_json_payload(raw_response: str) -> Dict[str, Any]:
 
 class OllamaClient:
     """
-    Local & Remote Tunnel Inference Interface for Ollama (`intuyt:macro` & `qwen3.8-flash-next:125b-a6b-q4_K_M`).
-    Includes `ngrok-skip-browser-warning: true` header for seamless Google Colab -> ngrok -> Ollama execution.
+    Inference Interface for local/remote Ollama endpoints.
+    Defaults safely to http://localhost:11434.
     """
     def __init__(
         self,
-        base_url: str = "https://comic-hugely-eft.ngrok-free.app",
-        model: str = "intuyt:macro",
+        base_url: str = "http://localhost:11434",
+        model: str = "llama3.2:3b",
         temperature: float = 0.1,
         timeout: int = 180
     ):
@@ -93,7 +95,7 @@ class OllamaClient:
         self.headers = {
             "Content-Type": "application/json",
             "ngrok-skip-browser-warning": "true",
-            "User-Agent": "AutoHyperontology-ProtoAGI/4.0"
+            "User-Agent": "AutoHyperontology/0.4.0"
         }
 
     def is_available(self) -> bool:
@@ -128,24 +130,24 @@ class OllamaClient:
         return res.json().get("response", "")
 
 
-EXTRACTION_SYSTEM_PROMPT = """You are an expert formal hyperontology compiler (Proto-AGI v4.0 schema).
+EXTRACTION_SYSTEM_PROMPT = """You are an expert formal hyperontology compiler (Proto-AGI schema).
 Derive a rich n-ary hypergraph ontology from the provided text.
 
 SCHEMA CONVENTIONS:
 1. "nodes": list of objects, each with:
-   - "id": snake_case string (e.g., "n_concept", "p_process", "mol_protein")
+   - "id": snake_case string (e.g., "n_concept", "p_process")
    - "name": canonical name
-   - "categories": 1 or more from ["Concept", "Property", "Process", "Discipline", "Level", "Structure", "Molecule", "Function", "Environment", "EthicalCase", "LegalConcept", "Evidence", "PopulationUnit"]
-   - "labels": list of descriptive keywords/tags in English (and Spanish if applicable)
-   - "attributes": rich dictionary preserving ALL concrete definitions, mechanisms, examples, quantitative findings, conditions, and outcomes from the text (e.g., {"description": "...", "mechanisms": [...], "findings": "...", "conditions": [...]})
+   - "categories": 1+ from ["Concept", "Property", "Process", "Discipline", "Level", "Structure", "Molecule", "Function", "Evidence"]
+   - "labels": list of descriptive keywords
+   - "attributes": dictionary preserving definitions, mechanisms, quantitative findings, conditions, and outcomes.
 
-2. "hyperedges": list of n-ary relations connecting 2 or more node IDs simultaneously, each with:
-   - "id": snake_case string (e.g., "h_causal_pathway")
-   - "type": e.g., "CausalLink", "StudyRelation", "PropertyCoverage", "Supports", "Composition", "LevelHierarchy", "TruthConstraints"
-   - "relation": specific predicate verb (e.g., "induces", "regulates", "exhibits_subset_of", "enables")
+2. "hyperedges": list of n-ary relations connecting 2+ node IDs simultaneously, each with:
+   - "id": snake_case string (e.g., "h_pathway_1")
+   - "type": e.g., "CausalLink", "StudyRelation", "PropertyCoverage", "Supports", "Composition"
+   - "relation": specific predicate verb
    - "connects": list of participating node IDs
-   - "constraints": dictionary of conditions, exceptions, or missing properties (optional)
-   - "notes": detailed summary sentence explaining the exact mechanism, empirical finding, or conclusion linking these nodes.
+   - "constraints": dictionary of conditions (optional)
+   - "notes": complete, detailed summary sentence explaining the mechanism or finding.
 
 Return strictly valid JSON: {"nodes": [...], "hyperedges": [...]}"""
 
@@ -154,6 +156,13 @@ class AutoHyperontologyExtractor:
     def __init__(self, ollama_client: Optional[OllamaClient] = None, theta_max: int = 3000):
         self.client = ollama_client or OllamaClient()
         self.theta_max = theta_max
+        self.use_mtt_4layer = True
+        self.lf_canonicalizer = LexicalFunctionCanonicalizer()
+        self.mtt_extraction_stats: Dict[str, int] = {
+            "edges_canonicalized": 0,
+            "support_verb_promotions": 0,
+            "symbolic_bypasses": 0,
+        }
 
     def extract_from_text(self, text: str, default_domain: str = "General") -> Hyperontology:
         chunks = greedy_token_bounded_chunk(text, theta_max=self.theta_max)
@@ -169,7 +178,7 @@ class AutoHyperontologyExtractor:
         prompt = (
             f"Domain: {default_domain}\n\n"
             f"Source Text:\n{chunk}\n\n"
-            f"Compile into Proto-AGI v4.0 Hyperontology JSON (preserve all mechanisms, findings, and definitions inside node 'attributes' and hyperedge 'notes'):"
+            f"Compile into Proto-AGI Hyperontology JSON:"
         )
         if self.client.is_available():
             try:
@@ -324,7 +333,6 @@ class AutoHyperontologyExtractor:
             raw_connects = e_raw.get("connects") or e_raw.get("nodes") or []
             node_ids = list(dict.fromkeys(normalize_list_str(raw_connects)))
 
-            # Auto-register any missing node referenced by a hyperedge so edges are never dropped!
             for nid in node_ids:
                 if not hyper.get_node(nid):
                     hyper.add_node(HyperNode(
@@ -352,11 +360,37 @@ class AutoHyperontologyExtractor:
                 if not isinstance(constraints_val, dict):
                     constraints_val = {"rule": str(constraints_val)}
 
+                raw_rel = str(e_raw.get("relation") or "relates")
+                raw_rel_type = str(e_raw.get("type") or e_raw.get("relation_type") or "StudyRelation")
+                explicit_lf = e_raw.get("lf_operator")
+                if self.use_mtt_4layer:
+                    lf_info = self.lf_canonicalizer.canonicalize_edge(
+                        relation=raw_rel,
+                        relation_type=raw_rel_type,
+                        notes=notes_val,
+                        explicit_lf=str(explicit_lf) if explicit_lf else None,
+                    )
+                    self.mtt_extraction_stats["edges_canonicalized"] += 1
+                    if lf_info["support_verb_promoted"]:
+                        self.mtt_extraction_stats["support_verb_promotions"] += 1
+                    if lf_info["bypassed"]:
+                        self.mtt_extraction_stats["symbolic_bypasses"] += 1
+                    sngrams_list = extract_sngrams(f"{lf_info['canonical_relation']} {notes_val}", n_max=3)[:16]
+                else:
+                    lf_info = {
+                        "canonical_relation": raw_rel,
+                        "lf_operator": "Neutral",
+                        "lf_id": 0,
+                        "lf_modifiers": [],
+                        "support_verb_promoted": False,
+                    }
+                    sngrams_list = []
+
                 edge = HyperEdge(
                     id=eid,
                     nodes=node_ids,
-                    relation_type=str(e_raw.get("type") or e_raw.get("relation_type") or "StudyRelation"),
-                    relation=str(e_raw.get("relation") or "relates"),
+                    relation_type=raw_rel_type,
+                    relation=lf_info["canonical_relation"],
                     roles=e_raw.get("roles", {}),
                     node_weights=e_raw.get("node_weights", {}),
                     constraints=constraints_val,
@@ -365,6 +399,12 @@ class AutoHyperontologyExtractor:
                     confidence=float(e_raw.get("confidence", 1.0)),
                     raptor_layer=int(e_raw.get("raptor_layer", 1)),
                     attributes=e_raw.get("attributes", {"notes": notes_val}),
-                    provenance={"source_chunk": source_chunk[:120]}
+                    provenance={"source_chunk": source_chunk[:120]},
+                    lf_operator=lf_info["lf_operator"],
+                    lf_id=lf_info["lf_id"],
+                    lf_modifiers=lf_info["lf_modifiers"],
+                    tier=int(e_raw.get("tier", e_raw.get("raptor_layer", 1)) or 1),
+                    sngrams=sngrams_list,
+                    support_verb_promoted=bool(lf_info["support_verb_promoted"]),
                 )
                 hyper.add_edge(edge)

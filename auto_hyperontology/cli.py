@@ -1,5 +1,6 @@
 """
 Auto-Hyperontology Command Line Interface (CLI)
+Defaults safely to http://localhost:11434.
 """
 
 import argparse
@@ -21,16 +22,16 @@ def main():
     build_parser.add_argument("--input", "-i", required=True, help="Input file or directory path")
     build_parser.add_argument("--output", "-o", default="hyperontology.json", help="Output JSON path")
     build_parser.add_argument("--webgl", "-w", default=None, help="Optional path to export WebGL reified JSON")
-    build_parser.add_argument("--model", "-m", default="qwen3.8-flash-next:125b-a6b-q4_K_M", help="Ollama extraction model")
-    build_parser.add_argument("--endpoint", "-e", default="https://comic-hugely-eft.ngrok-free.app", help="Ollama base URL")
+    build_parser.add_argument("--model", "-m", default="llama3.2:3b", help="Ollama extraction model")
+    build_parser.add_argument("--endpoint", "-e", default="http://localhost:11434", help="Ollama base URL")
     build_parser.add_argument("--domain", "-d", default="General", help="Default domain name")
     build_parser.add_argument("--theta-max", type=int, default=3000, help="Max BPE tokens per chunk")
 
-    query_parser = subparsers.add_parser("query", help="Execute Proto-AGI v4.0 query over compiled hyperontology")
+    query_parser = subparsers.add_parser("query", help="Execute Proto-AGI query over compiled hyperontology")
     query_parser.add_argument("--ontology", "-g", required=True, help="Path to compiled hyperontology JSON (or biol1.json)")
     query_parser.add_argument("--question", "-q", required=True, help="Natural language question")
-    query_parser.add_argument("--model", "-m", default="intuyt:macro", help="Ollama reasoning model")
-    query_parser.add_argument("--endpoint", "-e", default="https://comic-hugely-eft.ngrok-free.app", help="Ollama base URL")
+    query_parser.add_argument("--model", "-m", default="llama3.2:3b", help="Ollama reasoning model")
+    query_parser.add_argument("--endpoint", "-e", default="http://localhost:11434", help="Ollama base URL")
     query_parser.add_argument("--max-edges", type=int, default=5, help="Max hyperedges in slice")
 
     stats_parser = subparsers.add_parser("stats", help="Inspect topological, coprime, and OEIS A320228 metrics")

@@ -7,6 +7,14 @@ Large-to-Small LLM Knowledge Distillation and Adaptive Retrieval via OEIS A32022
 """
 
 import math
+from auto_hyperontology.mtt_layers import (
+    CRTCongruenceEncoder,
+    DEFAULT_CRT_MODULI,
+    LexicalFunctionCanonicalizer,
+    sngram_feature_vector,
+    soft_cosine_similarity,
+    prime_jump_traverse,
+)
 from typing import List, Dict, Tuple, Set, Optional, Any
 from auto_hyperontology.core import HyperEdge, HyperNode, Hyperontology, normalize_node_weights
 
@@ -69,8 +77,11 @@ class TopologicalIndexer:
     def __init__(self, hyperontology: Hyperontology):
         self.hyper = hyperontology
         self.prime_map: Dict[str, int] = {}
+        self.crt_encoder = CRTCongruenceEncoder(DEFAULT_CRT_MODULI)
+        self._lf_helper = LexicalFunctionCanonicalizer()
         self._assign_coprime_prime_labels()
         self._assign_factorization_positions()
+        self._assign_crt_keys()
 
     def _assign_coprime_prime_labels(self):
         sorted_nodes = sorted(
@@ -326,3 +337,167 @@ class TopologicalIndexer:
             "deviation_from_4_regularity": round(deviation_from_4, 2),
             "oeis_a320228_4_regular_space_size": a320228_count
         }
+
+    def compute_crt_key(self, edge: HyperEdge) -> int:
+        """
+        Layer 4 lossless CRT key K_CRT encoding (sigma(e) mod 997, lf_id, arity, tier)
+        across pairwise-coprime prime moduli (997, 97, 31, 13).
+        """
+        sigma = 1
+        for nid in edge.nodes:
+            p = self.prime_map.get(nid, 2)
+            sigma = (sigma * p) % self.crt_encoder.moduli[0]
+        return self.crt_encoder.encode(
+            sigma_mod=sigma,
+            lf_id=edge.lf_id,
+            arity=edge.cardinality,
+            tier=edge.tier,
+        )
+
+    def _assign_crt_keys(self):
+        for edge in self.hyper.edges.values():
+            edge.crt_key = self.compute_crt_key(edge)
+
+    def verify_crt_keys(self) -> Dict[str, Any]:
+        """Verifies lossless CRT decoding for every hyperedge in the hyperontology."""
+        total = len(self.hyper.edges)
+        verified = 0
+        for edge in self.hyper.edges.values():
+            if edge.crt_key is None:
+                edge.crt_key = self.compute_crt_key(edge)
+            sigma_m, lf_id, arity, tier = self.crt_encoder.decode(edge.crt_key)
+            if (
+                lf_id == (edge.lf_id % self.crt_encoder.moduli[1])
+                and arity == (edge.cardinality % self.crt_encoder.moduli[2])
+                and tier == (edge.tier % self.crt_encoder.moduli[3])
+            ):
+                verified += 1
+        return {
+            "total_edges": total,
+            "verified_edges": verified,
+            "all_valid": (verified == total),
+            "moduli": list(self.crt_encoder.moduli),
+        }
+
+    def schedule_normalized_retrieval(
+        self,
+        candidate_edges: List[HyperEdge],
+        seed_nodes: List[str],
+        query_text: str = "",
+        lam: float = 0.55,
+        use_soft_cosine: bool = True,
+        soft_cos_alpha: float = 0.5,
+    ) -> List[Tuple[HyperEdge, float]]:
+        """
+        4-Layer Normalized Retrieval Scoring R_lambda(e, q):
+          1. Computes normalized topological relevance (seed overlap + cardinal density + OEIS A320228 prior).
+          2. Computes Layer 1 Soft Cosine similarity over sn-gram vectors between query and edge.
+          3. Applies Layer 2 Mel'cuk LF intent alignment boost when query LF matches edge LF.
+          4. Combines convexly: R_lambda = lam * S_lex_syn + (1 - lam) * S_topo_norm in [0, 1].
+        """
+        if not candidate_edges:
+            return []
+
+        lam_c = max(0.0, min(1.0, float(lam)))
+        seed_set = set(seed_nodes)
+        q_vec = sngram_feature_vector(query_text) if query_text else {}
+        q_lf_intents = self._lf_helper.detect_query_lf_intent(query_text) if query_text else []
+
+        raw_topo: List[float] = []
+        raw_sem: List[float] = []
+
+        for edge in candidate_edges:
+            # Topological score (ordinal-cardinal prior + seed coverage)
+            overlap = len(set(edge.nodes) & seed_set)
+            seed_cov = overlap / float(max(1, len(seed_set)))
+            max_deg = max((self.hyper.nodes[nid].connectivity_degree for nid in edge.nodes if nid in self.hyper.nodes), default=1)
+            f_oc = f_oc_retrieval_score(max_deg, edge.cardinality, edge.factorization_pos, alpha=0.45, beta=0.55)
+            # Compress f_oc via log1p so high cardinalities don't swamp lexical relevance
+            topo_val = 0.65 * seed_cov + 0.35 * (math.log1p(f_oc) / (1.0 + math.log1p(f_oc)))
+            raw_topo.append(topo_val)
+
+            # Layer 1 Soft Cosine over sn-grams + Layer 2 LF intent alignment
+            if q_vec:
+                e_text = " ".join([
+                    edge.relation,
+                    edge.relation_type,
+                    edge.notes,
+                    " ".join(edge.sngrams),
+                    " ".join(edge.nodes),
+                ])
+                e_vec = sngram_feature_vector(e_text)
+                sim_val = soft_cosine_similarity(
+                    q_vec, e_vec, alpha=soft_cos_alpha, identity_s=(not use_soft_cosine)
+                )
+            else:
+                sim_val = 0.0
+
+            lf_boost = 0.0
+            if q_lf_intents and edge.lf_operator in q_lf_intents:
+                lf_boost = 0.15
+            elif edge.lf_operator != "Neutral":
+                lf_boost = 0.03
+            raw_sem.append(min(1.0, sim_val + lf_boost))
+
+        # Min-max normalize topological scores across candidates when spread > 0
+        t_min, t_max = min(raw_topo), max(raw_topo)
+        s_min, s_max = min(raw_sem), max(raw_sem)
+
+        scored: List[Tuple[HyperEdge, float]] = []
+        for edge, t_v, s_v in zip(candidate_edges, raw_topo, raw_sem):
+            t_norm = (t_v - t_min) / (t_max - t_min) if (t_max - t_min) > 1e-9 else t_v
+            s_norm = (s_v - s_min) / (s_max - s_min) if (s_max - s_min) > 1e-9 else s_v
+            r_lam = round(lam_c * s_norm + (1.0 - lam_c) * t_norm, 4)
+            scored.append((edge, r_lam))
+
+        scored.sort(key=lambda item: (item[1], item[0].confidence, item[0].cardinality), reverse=True)
+        return scored
+
+    def select_under_token_budget(
+        self,
+        ranked_edges: List[Tuple[HyperEdge, float]],
+        max_edges: int = 6,
+        token_budget: Optional[int] = None,
+    ) -> List[Tuple[HyperEdge, float]]:
+        """
+        Greedy budget-aware edge selection: always keeps at least 1 top edge, then adds
+        remaining ranked edges up to `max_edges` while respecting `token_budget` (approx BPE tokens).
+        """
+        if not ranked_edges:
+            return []
+        if token_budget is None or token_budget <= 0:
+            return ranked_edges[:max_edges]
+
+        selected: List[Tuple[HyperEdge, float]] = []
+        used_tokens = 0
+        seen_nodes: Set[str] = set()
+
+        for edge, score in ranked_edges:
+            if len(selected) >= max_edges:
+                break
+            # Estimate incremental tokens of this edge + any unseen incident nodes
+            edge_chars = len(edge.relation) + len(edge.notes) + 40
+            new_node_chars = 0
+            for nid in edge.nodes:
+                if nid not in seen_nodes:
+                    node = self.hyper.get_node(nid)
+                    if node:
+                        new_node_chars += len(node.name) + min(180, len(str(node.attributes))) + 30
+            est_tokens = max(12, int((edge_chars + new_node_chars) / 3.8))
+            if selected and (used_tokens + est_tokens) > token_budget:
+                continue
+            selected.append((edge, score))
+            used_tokens += est_tokens
+            seen_nodes.update(edge.nodes)
+
+        return selected
+
+    def prime_jump_traverse_edges(
+        self,
+        edges: Optional[List[HyperEdge]] = None,
+        stride_prime: int = 3,
+        max_items: Optional[int] = None,
+    ) -> List[HyperEdge]:
+        """Layer 4 prime-jump traversal over hyperedges with stride Delta_s = p_s."""
+        target = edges if edges is not None else list(self.hyper.edges.values())
+        return prime_jump_traverse(target, stride_prime=stride_prime, max_items=max_items)

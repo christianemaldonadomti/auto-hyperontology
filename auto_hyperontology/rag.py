@@ -2,6 +2,7 @@
 Auto-Hyperontology RAG (Hyper-RAG) Universal Facade
 Provides a clean, corpus-agnostic Python API for building, indexing, distilling,
 visualizing, and querying n-ary mathematical hyperontologies.
+Defaults safely to http://localhost:11434 and generic models.
 """
 
 import os
@@ -16,28 +17,47 @@ from auto_hyperontology.topology import TopologicalIndexer
 class HyperRAG:
     def __init__(
         self,
-        model: str = "intuyt:macro",
-        base_url: str = "https://comic-hugely-eft.ngrok-free.app",
+        model: str = "llama3.2:3b",
+        base_url: str = "http://localhost:11434",
         hyperontology: Optional[Hyperontology] = None,
         default_domain: str = "General",
         temperature: float = 0.1,
         theta_max: int = 3000,
         alpha: float = 0.45,
-        beta: float = 0.55
+        beta: float = 0.55,
+        use_mtt_4layer: bool = True,
+        lam: float = 0.55,
+        token_budget: Optional[int] = None,
+        prune_peripheral_attributes: bool = True,
+        tau_merge: float = 0.72,
+        canonical_merge_on_ingest: bool = True,
     ):
         self.model = model
         self.base_url = base_url
         self.default_domain = default_domain
         self.alpha = alpha
         self.beta = beta
+        self.use_mtt_4layer = use_mtt_4layer
+        self.lam = lam
+        self.token_budget = token_budget
+        self.prune_peripheral_attributes = prune_peripheral_attributes
+        self.tau_merge = tau_merge
+        self.canonical_merge_on_ingest = canonical_merge_on_ingest
+        self.last_merge_stats: Dict[str, Any] = {"merged_count": 0, "remaining_edges": 0, "merges": []}
         self.client = OllamaClient(base_url=base_url, model=model, temperature=temperature)
         self.hyper = hyperontology or Hyperontology(name="UserHyperontology")
         self.extractor = AutoHyperontologyExtractor(ollama_client=self.client, theta_max=theta_max)
+        self.extractor.use_mtt_4layer = use_mtt_4layer
         self.reasoner = ProtoAGIReasoner(
             hyperontology=self.hyper,
             ollama_client=self.client,
             alpha=self.alpha,
-            beta=self.beta
+            beta=self.beta,
+            use_mtt_4layer=self.use_mtt_4layer,
+            use_normalized_ranking=self.use_mtt_4layer,
+            lam=self.lam,
+            token_budget=self.token_budget,
+            prune_peripheral_attributes=self.prune_peripheral_attributes,
         )
 
     def _refresh_engine(self):
@@ -45,13 +65,20 @@ class HyperRAG:
             hyperontology=self.hyper,
             ollama_client=self.client,
             alpha=self.alpha,
-            beta=self.beta
+            beta=self.beta,
+            use_mtt_4layer=self.use_mtt_4layer,
+            use_normalized_ranking=self.use_mtt_4layer,
+            lam=self.lam,
+            token_budget=self.token_budget,
+            prune_peripheral_attributes=self.prune_peripheral_attributes,
         )
 
     def add_text(self, text: str, domain: Optional[str] = None) -> "HyperRAG":
         target_domain = domain or self.default_domain
         extracted = self.extractor.extract_from_text(text, default_domain=target_domain)
         self._merge_hyperontology(extracted)
+        if self.use_mtt_4layer and self.canonical_merge_on_ingest:
+            self.last_merge_stats = self.hyper.canonical_merge_edges(tau_merge=self.tau_merge)
         self._refresh_engine()
         return self
 
@@ -119,11 +146,12 @@ class HyperRAG:
     def load(
         cls,
         filepath: str,
-        model: str = "intuyt:macro",
-        base_url: str = "https://comic-hugely-eft.ngrok-free.app"
+        model: str = "llama3.2:3b",
+        base_url: str = "http://localhost:11434",
+        **kwargs,
     ) -> "HyperRAG":
         hyper = Hyperontology.load_json(filepath)
-        return cls(model=model, base_url=base_url, hyperontology=hyper)
+        return cls(model=model, base_url=base_url, hyperontology=hyper, **kwargs)
 
     def stats(self) -> Dict[str, Any]:
         indexer = self.reasoner.indexer
@@ -137,7 +165,17 @@ class HyperRAG:
             "categories": list(self.hyper.category_to_nodes.keys()),
             "coprime_labeling_verified": indexer.verify_coprime_adjacency(),
             "a320228_regularity": reg_info,
-            "curriculum_counts": {k: len(v) for k, v in curriculum.items()}
+            "curriculum_counts": {k: len(v) for k, v in curriculum.items()},
+            "mtt_4layer_stats": {
+                "enabled": self.use_mtt_4layer,
+                "lf_distribution": {
+                    lf: sum(1 for e in self.hyper.edges.values() if e.lf_operator == lf)
+                    for lf in sorted({e.lf_operator for e in self.hyper.edges.values()})
+                },
+                "support_verb_promotions": sum(1 for e in self.hyper.edges.values() if e.support_verb_promoted),
+                "last_canonical_merge": self.last_merge_stats,
+                "crt_verification": indexer.verify_crt_keys(),
+            },
         }
 
     def _merge_hyperontology(self, other: Hyperontology):

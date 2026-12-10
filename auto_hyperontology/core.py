@@ -10,6 +10,12 @@ from typing import List, Dict, Any, Optional, Set, Tuple
 import json
 import math
 import uuid
+from auto_hyperontology.mtt_layers import (
+    MELCUK_LEXICAL_FUNCTIONS,
+    lf_classes_compatible,
+    sngram_feature_vector,
+    soft_cosine_similarity,
+)
 
 
 def normalize_list_str(val: Any, default: Optional[List[str]] = None) -> List[str]:
@@ -117,14 +123,28 @@ class HyperNode:
     def is_boundary(self) -> bool:
         return len(set(self.domains)) > 1 or len(set(self.categories)) > 1
 
-    def to_slice_dict(self) -> Dict[str, Any]:
-        """Formats node in the exact biol1.json schema expected by Proto-AGI v4.0."""
+    def to_slice_dict(self, compact: bool = False) -> Dict[str, Any]:
+        """Formats node in Proto-AGI schema; when compact=True, prunes verbose peripheral attributes."""
+        attrs = self.attributes
+        if compact and isinstance(attrs, dict) and attrs:
+            pruned: Dict[str, Any] = {}
+            for k in ("definitional_note", "mechanism", "clinical_significance", "summary", "context_excerpt"):
+                if k in attrs:
+                    val = attrs[k]
+                    pruned[k] = val[:160] if isinstance(val, str) and len(val) > 160 else val
+                    if len(pruned) >= 2:
+                        break
+            if not pruned:
+                first_k = next(iter(attrs.keys()))
+                first_v = attrs[first_k]
+                pruned[first_k] = first_v[:160] if isinstance(first_v, str) and len(first_v) > 160 else first_v
+            attrs = pruned
         return {
             "id": self.id,
             "name": self.name,
             "categories": self.categories,
-            "labels": self.labels if self.labels else self.aliases,
-            "attributes": self.attributes
+            "labels": (self.labels if self.labels else self.aliases)[:3] if compact else (self.labels if self.labels else self.aliases),
+            "attributes": attrs
         }
 
 
@@ -159,6 +179,15 @@ class HyperEdge:
     provenance: Dict[str, Any] = field(default_factory=dict)
     factorization_pos: int = 1
     raptor_layer: int = 0
+    # 4-Layer Neurosymbolic MTT Extensions (strictly partitioned subspaces)
+    lf_operator: str = "Neutral"
+    lf_id: int = 0
+    lf_modifiers: List[str] = field(default_factory=list)
+    ordinal_slots: List[Tuple[int, str, float]] = field(default_factory=list)
+    tier: int = 0
+    sngrams: List[str] = field(default_factory=list)
+    crt_key: Optional[int] = None
+    support_verb_promoted: bool = False
 
     def __post_init__(self):
         self.id = str(self.id).strip()
@@ -185,23 +214,47 @@ class HyperEdge:
             self.confidence = max(0.0, min(1.0, float(self.confidence)))
         except (ValueError, TypeError):
             self.confidence = 0.9
+        # Layer 2 & Layer 3 invariants
+        self.lf_operator = str(self.lf_operator or "Neutral").strip()
+        if self.lf_operator not in MELCUK_LEXICAL_FUNCTIONS:
+            self.lf_operator = "Neutral"
+        self.lf_id = MELCUK_LEXICAL_FUNCTIONS.get(self.lf_operator, 0)
+        self.lf_modifiers = normalize_list_str(self.lf_modifiers)
+        self.sngrams = normalize_list_str(self.sngrams)
+        try:
+            self.tier = max(0, int(self.tier if self.tier is not None else self.raptor_layer))
+        except (ValueError, TypeError):
+            self.tier = int(self.raptor_layer)
+        if not self.ordinal_slots and self.nodes:
+            self.ordinal_slots = [
+                (idx + 1, nid, float(self.node_weights.get(nid, round(1.0 / len(self.nodes), 4))))
+                for idx, nid in enumerate(self.nodes)
+            ]
 
     @property
     def cardinality(self) -> int:
         return len(self.nodes)
 
-    def to_slice_dict(self) -> Dict[str, Any]:
-        """Formats hyperedge in the exact biol1.json schema expected by Proto-AGI v4.0."""
+    def to_slice_dict(self, compact: bool = False) -> Dict[str, Any]:
+        """Formats hyperedge in Proto-AGI schema with optional Layer 2/3/4 metadata."""
         d: Dict[str, Any] = {
             "id": self.id,
             "type": self.relation_type,
             "relation": self.relation,
             "connects": self.nodes,
         }
+        if self.lf_operator and self.lf_operator != "Neutral":
+            d["lf_operator"] = self.lf_operator
+        if self.lf_modifiers:
+            d["lf_modifiers"] = self.lf_modifiers
+        if not compact and self.ordinal_slots:
+            d["ordinal_slots"] = [[i, n, w] for i, n, w in self.ordinal_slots]
+        if self.crt_key is not None and not compact:
+            d["crt_key"] = self.crt_key
         if self.constraints:
             d["constraints"] = self.constraints
         if self.notes:
-            d["notes"] = self.notes
+            d["notes"] = self.notes[:220] if compact and len(self.notes) > 220 else self.notes
         return d
 
 
@@ -358,12 +411,111 @@ class Hyperontology:
             "links": links
         }
 
+    def canonical_merge_edges(self, tau_merge: float = 0.72, alpha: float = 0.5) -> Dict[str, Any]:
+        """
+        Layer 3 Canonical Hyperedge Merging:
+        Merges pairs of hyperedges (e1, e2) when:
+          1. Ordinal node slots align (same node set or ordered prefix/subset alignment),
+          2. Layer 2 LF operator classes are compatible (never merging opposite polarities),
+          3. Layer 1 Soft Cosine similarity over sn-gram vectors >= tau_merge.
+        Returns merge statistics for experiment logging.
+        """
+        edge_ids = list(self.edges.keys())
+        if len(edge_ids) < 2:
+            return {"merged_count": 0, "remaining_edges": len(edge_ids), "merges": []}
+
+        # Precompute Layer 1 sn-gram feature vectors per edge
+        edge_vecs: Dict[str, Dict[str, float]] = {}
+        for eid in edge_ids:
+            e = self.edges[eid]
+            text_repr = " ".join([e.relation, e.relation_type, e.notes, " ".join(e.sngrams)])
+            edge_vecs[eid] = sngram_feature_vector(text_repr)
+
+        removed: Set[str] = set()
+        merges: List[Dict[str, Any]] = []
+
+        for i in range(len(edge_ids)):
+            eid1 = edge_ids[i]
+            if eid1 in removed or eid1 not in self.edges:
+                continue
+            e1 = self.edges[eid1]
+            set1 = set(e1.nodes)
+
+            for j in range(i + 1, len(edge_ids)):
+                eid2 = edge_ids[j]
+                if eid2 in removed or eid2 not in self.edges:
+                    continue
+                e2 = self.edges[eid2]
+                set2 = set(e2.nodes)
+
+                # 1. Ordinal / participant alignment: exact set match or >= 0.75 Jaccard overlap
+                union_len = len(set1 | set2)
+                if union_len == 0:
+                    continue
+                node_jacc = len(set1 & set2) / float(union_len)
+                if node_jacc < 0.75:
+                    continue
+
+                # 2. Layer 2 LF compatibility check
+                if not lf_classes_compatible(e1.lf_operator, e2.lf_operator):
+                    continue
+
+                # 3. Layer 1 Soft Cosine check
+                sim = soft_cosine_similarity(edge_vecs[eid1], edge_vecs[eid2], alpha=alpha)
+                if sim < tau_merge:
+                    continue
+
+                # Merge e2 into e1
+                if e1.lf_operator == "Neutral" and e2.lf_operator != "Neutral":
+                    e1.lf_operator = e2.lf_operator
+                    e1.lf_id = e2.lf_id
+                for mod in e2.lf_modifiers:
+                    if mod not in e1.lf_modifiers:
+                        e1.lf_modifiers.append(mod)
+                for sng in e2.sngrams:
+                    if sng not in e1.sngrams:
+                        e1.sngrams.append(sng)
+                for nid in e2.nodes:
+                    if nid not in e1.nodes:
+                        e1.nodes.append(nid)
+                        self.node_to_edges[nid].add(e1.id)
+                e1.ordinal_slots = [
+                    (idx + 1, nid, float(e1.node_weights.get(nid, round(1.0 / len(e1.nodes), 4))))
+                    for idx, nid in enumerate(e1.nodes)
+                ]
+                if e2.notes and e2.notes not in e1.notes:
+                    e1.notes = (e1.notes + " | " + e2.notes).strip(" |")
+                e1.confidence = max(e1.confidence, e2.confidence)
+                e1.support_verb_promoted = e1.support_verb_promoted or e2.support_verb_promoted
+
+                # Remove e2 cleanly from adjacency structures
+                for nid in e2.nodes:
+                    self.node_to_edges[nid].discard(eid2)
+                del self.edges[eid2]
+                removed.add(eid2)
+                merges.append({
+                    "kept": eid1,
+                    "merged": eid2,
+                    "soft_cosine": round(sim, 4),
+                    "lf_operator": e1.lf_operator,
+                })
+
+        # Refresh node degrees after merging
+        for nid, node in self.nodes.items():
+            node.connectivity_degree = len(self.node_to_edges.get(nid, set()))
+
+        return {
+            "merged_count": len(removed),
+            "remaining_edges": len(self.edges),
+            "merges": merges,
+        }
+
     def to_dict(self) -> Dict[str, Any]:
         return {
             "ontology": {
                 "id": self.name.lower(),
                 "name": self.name,
-                "version": "4.0"
+                "version": "5.0-mtt"
             },
             "name": self.name,
             "nodes": [asdict(n) for n in self.nodes.values()],
@@ -439,7 +591,15 @@ class Hyperontology:
                 notes=notes_str,
                 confidence=ed.get("confidence", 1.0),
                 domain_scope=ed.get("domain_scope", ["Biology"]),
-                attributes=ed.get("attributes", {"notes": notes_str} if notes_str else {})
+                attributes=ed.get("attributes", {"notes": notes_str} if notes_str else {}),
+                lf_operator=ed.get("lf_operator", "Neutral"),
+                lf_id=int(ed.get("lf_id", 0) or 0),
+                lf_modifiers=ed.get("lf_modifiers", []),
+                ordinal_slots=[tuple(x) for x in ed.get("ordinal_slots", []) if isinstance(x, (list, tuple)) and len(x) == 3],
+                tier=int(ed.get("tier", ed.get("raptor_layer", 0)) or 0),
+                sngrams=ed.get("sngrams", []),
+                crt_key=ed.get("crt_key"),
+                support_verb_promoted=bool(ed.get("support_verb_promoted", False)),
             )
             if len(edge.nodes) >= 1:
                 h.add_edge(edge)

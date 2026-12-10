@@ -1,9 +1,6 @@
 """
 Auto-Hyperontology: Real Live Benchmark Evaluation Suite (Hyper-RAG v4.0 vs. Flat Vector/BM25 Text RAG)
-Evaluates both systems fairly:
-- Evaluates Hyper-RAG on its grounded technical trace (`[REF]` block or full answer) so bilingual
-  `[NAT]` Spanish explanations are not falsely penalized as "unsupported English words".
-- Preserves full node `attributes` and hyperedge `notes`/`constraints` in `CURRENT GRAPH SLICE`.
+Defaults safely to http://localhost:11434.
 """
 
 import re
@@ -20,12 +17,12 @@ from auto_hyperontology.reasoner import WH_PER_1K_3B, CO2_KG_PER_1K_3B, WH_PER_1
 
 class RealFlatTextRAG:
     """
-    Genuine Standard Text RAG Baseline (Okapi BM25: k1=1.5, b=0.75 + live Ollama generation).
+    Standard Text RAG Baseline (Okapi BM25: k1=1.5, b=0.75 + live Ollama generation).
     """
     def __init__(
         self,
         ollama_client: OllamaClient,
-        chunk_words: int = 80,
+        chunk_words: int = 75,
         overlap_words: int = 15,
         k1: float = 1.5,
         b: float = 0.75
@@ -128,13 +125,6 @@ def evaluate_response_grounding(
     expected_decision: Optional[str] = None,
     ollama_client: Optional[OllamaClient] = None
 ) -> Dict[str, Any]:
-    """
-    Evaluates Faithfulness, Ground-Truth Recall, and Unsupported Token Ratio.
-    If the answer contains Proto-AGI v4.0 `[REF]` and `[NAT]` sections, evaluates English
-    grounding primarily on the `[REF]` technical block so bilingual `[NAT]` Spanish translations
-    are not falsely counted as hallucinated English words.
-    """
-    # Extract [REF] technical block if present for fair English grounding audit
     ref_match = re.search(r"\[REF\](.*?)(?=\[NAT\]|\[TOOL:|$)", answer, re.DOTALL | re.IGNORECASE)
     eval_text = ref_match.group(1).strip() if (ref_match and ref_match.group(1).strip()) else answer
 
@@ -185,8 +175,6 @@ def evaluate_response_grounding(
             "is_refusal": is_refusal
         }
 
-    # Check stem/prefix match (4-char prefix) in addition to exact word match so morphological variants
-    # (e.g. "administer" vs "administered", "diagnose" vs "diagnostic") are properly credited as grounded!
     ctx_prefixes = {w[:5] for w in ctx_words if len(w) >= 5}
     supported_count = sum(
         1 for w in ans_words
@@ -201,7 +189,6 @@ def evaluate_response_grounding(
         if (w in ans_words) or (len(w) >= 5 and w[:5] in ans_prefixes)
     )
     recall = gt_hits / float(len(gt_ans_words)) if gt_ans_words else 1.0
-
     hallucinated = (unsupported_ratio > 0.35) or is_refusal
 
     return {
@@ -215,14 +202,13 @@ def evaluate_response_grounding(
 
 def run_live_rag_benchmark(
     pubsub_samples: List[Dict[str, Any]],
-    base_url: str = "https://comic-hugely-eft.ngrok-free.app",
-    extraction_model: str = "qwen3.8-flash-next:125b-a6b-q4_K_M",
-    reasoning_model: str = "intuyt:macro",
+    base_url: str = "http://localhost:11434",
+    extraction_model: str = "llama3.2:3b",
+    reasoning_model: str = "llama3.2:3b",
     precompiled_rag: Optional[HyperRAG] = None,
     include_adversarial_queries: bool = True
 ) -> Dict[str, Any]:
     client = OllamaClient(base_url=base_url, model=reasoning_model, temperature=0.1)
-
     raw_docs = [s["context"] for s in pubsub_samples if s.get("context")]
 
     flat_rag = RealFlatTextRAG(ollama_client=client, chunk_words=75, overlap_words=15)
