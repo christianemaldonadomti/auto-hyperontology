@@ -45,6 +45,11 @@ Every hyperedge $e \in E$ is maintained across four independent, non-interfering
 4. **Layer 4 ($`\Pi_{\mathrm{arith}}`$) — Lossless CRT Keys, Normalized $`R_\lambda`$, & Budget Pruning** (`topology.py`, `reasoner.py`):
    - Packs `(sigma_mod, lf_id, arity, tier)` into a single lossless 32-bit integer via the **Chinese Remainder Theorem** (`CRTCongruenceEncoder`) over pairwise-coprime moduli `(997, 97, 31, 13)`.
    - Ranks candidate hyperedges via `schedule_normalized_retrieval` using the convex normalized score:
+$$
+R_\lambda(e, q) = 0.55\,\widehat{S}_{\mathrm{sem}}(e, q) + 0.45\,\widehat{S}_{\mathrm{topo}}(e, q)
+$$
+
+   - Combines coprime `prime_jump_traverse`, greedy token-budgeted slice selection (`select_under_token_budget`), and peripheral node attribute pruning (`compact=True`).
 
 ---
 
