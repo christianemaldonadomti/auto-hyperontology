@@ -25,11 +25,7 @@ Retrieval-Augmented Generation (RAG) with local and sovereign language models fa
 
 > **Terminological Note:** Throughout this repository and paper, **"layer"** refers to a **modular symbolic representational tier** (analogous to database indexing strata or network protocol layers)—**not** a neural network layer in the deep-learning sense. The underlying local LLM remains completely frozen and unedited.
 
-&lt;!-- Optional: save the infographic poster to docs/poster_4layer_v05.jpg and uncomment below
-&lt;p align=&quot;center&quot;&gt;
-  &lt;img src=&quot;docs/poster_4layer_v05.jpg&quot; alt=&quot;Four-Layer Neurosymbolic Hyperontology Architecture Poster&quot; width=&quot;760&quot;&gt;
-&lt;/p&gt;
---&gt;
+<img src="docs/poster_4layer_v05.jpg" alt="Four-Layer Neurosymbolic Hyperontology Architecture Poster" width="760"> 
 
 ---
 
