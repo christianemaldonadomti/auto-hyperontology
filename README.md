@@ -33,18 +33,18 @@ Retrieval-Augmented Generation (RAG) with local and sovereign language models fa
 
 Every hyperedge $e \in E$ is maintained across four independent, non-interfering coordinate projections ($\Pi_{\mathrm{syn}} \perp \Pi_{\mathrm{lf}} \perp \Pi_{\mathrm{ord/card}} \perp \Pi_{\mathrm{arith}}$) so refining one tier never corrupts another:
 
-1. **Layer 1 ($\Pi_{\mathrm{syn}}$) — Syntactic $n$-Grams & PSD Soft Cosine Measure** (`auto_hyperontology/mtt_layers.py`):
+1. **Layer 1 ($`\Pi_{\mathrm{syn}}`$) — Syntactic $n$-Grams & PSD Soft Cosine Measure** (`auto_hyperontology/mtt_layers.py`):
    - Extracts dependency-based **syntactic $n$-grams (sn-grams)** serialized in Sidorov's bifurcated bracket-and-comma metalanguage $\mu(\tau)$ (e.g., `inhibits[metformin,gluconeogenesis]`) via `extract_sngrams`.
-   - Builds a guaranteed **Positive Semi-Definite (PSD)** feature similarity matrix $S_{\mathrm{PSD}}$ via normalized Gram projection (`build_psd_similarity_matrix`) and scores matches with the **Gelbukh–Sidorov Soft Cosine Measure** (`soft_cosine_similarity`), collapsing identically to standard cosine when $S = I$.
-2. **Layer 2 ($\Pi_{\mathrm{lf}}$) — Meaning-Text Theory Lexical Functions** (`LexicalFunctionCanonicalizer`):
+   - Builds a guaranteed **Positive Semi-Definite (PSD)** feature similarity matrix $`S_{\mathrm{PSD}}`$ via normalized Gram projection (`build_psd_similarity_matrix`) and scores matches with the **Gelbukh–Sidorov Soft Cosine Measure** (`soft_cosine_similarity`), collapsing identically to standard cosine when $S = I$.
+2. **Layer 2 ($`\Pi_{\mathrm{lf}}`$) — Meaning-Text Theory Lexical Functions** (`LexicalFunctionCanonicalizer`):
    - Deterministic catalog of **65 Simple Standard Mel'čuk Lexical Functions** (`MELCUK_LEXICAL_FUNCTIONS`, IDs `1..65`, plus `0 = Neutral`).
    - Bilingual English/Spanish **support-verb promotion** (`Oper1`, `Oper2`, `Func0`, `Labor12`), **symbolic-domain bypass** (SMILES, equations, numeric tables), and a hard **clinical polarity guardrail** (`lf_classes_compatible`) that blocks merging opposite operators (`CausFunc0` vs. `LiquFunc0`, `Fact0` vs. `AntiFact0`, `Ver` vs. `AntiVer`, `Bon` vs. `AntiBon`, `Magn` vs. `AntiMagn`, `Incep` vs. `Fin`).
-3. **Layer 3 ($\Pi_{\mathrm{ord/card}}$) — Attributed $n$-Ary Hyperedges & Canonical Merging** (`core.py`):
+3. **Layer 3 ($`\Pi_{\mathrm{ord/card}}`$) — Attributed $n$-Ary Hyperedges & Canonical Merging** (`core.py`):
    - Stores rich $n$-ary hyperedges with `lf_operator`, `lf_id`, `lf_modifiers`, `ordinal_slots`, `tier`, `sngrams`, and `crt_key` while remaining **100% backwards-compatible** with `v0.4.0` / `biol1.json` schemas.
-   - `Hyperontology.canonical_merge_edges(tau_merge=0.72)` merges near-duplicate hyperedges only when participant overlap $\ge 0.75$, LF polarities are compatible, and PSD Soft Cosine $\ge \tau_{\mathrm{merge}}$.
-4. **Layer 4 ($\Pi_{\mathrm{arith}}$) — Lossless CRT Keys, Normalized $R_\lambda$, & Budget Pruning** (`topology.py`, `reasoner.py`):
+   - `Hyperontology.canonical_merge_edges(tau_merge=0.72)` merges near-duplicate hyperedges only when participant overlap $\ge 0.75$, LF polarities are compatible, and PSD Soft Cosine $`\ge \tau_{\mathrm{merge}}`$.
+4. **Layer 4 ($`\Pi_{\mathrm{arith}}`$) — Lossless CRT Keys, Normalized $`R_\lambda`$, & Budget Pruning** (`topology.py`, `reasoner.py`):
    - Packs `(sigma_mod, lf_id, arity, tier)` into a single lossless 32-bit integer via the **Chinese Remainder Theorem** (`CRTCongruenceEncoder`) over pairwise-coprime moduli `(997, 97, 31, 13)`.
-   - Ranks candidate hyperedges using normalized convex scoring $R_\lambda(e, q) = 0.55\,\widehat{S}_{\mathrm{sem}} + 0.45\,\widehat{S}_{\mathrm{topo}}$ (`schedule_normalized_retrieval`), coprime `prime_jump_traverse`, greedy token-budgeted slice selection (`select_under_token_budget`), and peripheral node attribute pruning (`compact=True`).
+   - Ranks candidate hyperedges via `schedule_normalized_retrieval` using the convex normalized score:
 
 ---
 
