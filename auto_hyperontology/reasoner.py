@@ -5,9 +5,12 @@ Integrates:
    via `intuyt:macro` to bridge multilingual/natural queries into the ontology namespace.
 2. Complete 1-Hop Neighborhood Subgraph Expansion (`index.php` lines 93-117) ranked by
    A320228 Ordinal-Cardinal Mixing ($F_{OC}$) and RAPTOR Cardinality Gating.
-3. Full `CURRENT GRAPH SLICE` Serialization (`nodes` with `attributes` + `edges` with `notes`
+3. Optional v0.6.0 Decision-Model Hyperontology Navigation (`BaseNavigator` subclasses:
+   Heuristic, DecisionTree, TOPSIS, System-One `/v1/systemone`) emitting a deterministic
+   proof-carrying `NavigationTrace`.
+4. Full `CURRENT GRAPH SLICE` Serialization (`nodes` with `attributes` + `edges` with `notes`
    and `constraints`, matching `biol1.json`).
-4. Structured ReAct Forensic Output (`[THINK]`, `[REF]`, `[NAT]`, and `[TOOL: EXPAND_NODE: id]`).
+5. Structured ReAct Forensic Output (`[THINK]`, `[REF]`, `[NAT]`, and `[TOOL: EXPAND_NODE: id]`).
 """
 
 import json
@@ -17,6 +20,7 @@ from dataclasses import dataclass, field
 from auto_hyperontology.core import Hyperontology, HyperNode, HyperEdge
 from auto_hyperontology.topology import TopologicalIndexer
 from auto_hyperontology.extractor import OllamaClient, estimate_bpe_tokens
+from auto_hyperontology.navigator import BaseNavigator, NavigationTrace
 
 
 WH_PER_1K_3B = 0.0333
@@ -59,12 +63,14 @@ class ReasoningResult:
     nat_block: str
     answer: str
     metrics: AMEMetrics
+    navigation_trace: Optional[NavigationTrace] = None
 
 
 class ProtoAGIReasoner:
     """
     Combines the exact Proto-AGI v4.0 Forensic pipeline from `index.php` with
-    A320228 Ordinal-Cardinal Mixing ($F_{OC}$), RAPTOR Cardinality Gating, and GreenAGI metrics.
+    A320228 Ordinal-Cardinal Mixing ($F_{OC}$), RAPTOR Cardinality Gating,
+    optional v0.6.0 Decision-Model Navigation, and GreenAGI metrics.
     """
     def __init__(
         self,
@@ -79,6 +85,7 @@ class ProtoAGIReasoner:
         lam: float = 0.55,
         token_budget: Optional[int] = None,
         prune_peripheral_attributes: bool = True,
+        navigator: Optional[BaseNavigator] = None,
     ):
         self.hyper = hyperontology
         self.client = ollama_client or OllamaClient()
@@ -92,6 +99,7 @@ class ProtoAGIReasoner:
         self.lam = lam
         self.token_budget = token_budget
         self.prune_peripheral_attributes = prune_peripheral_attributes
+        self.navigator = navigator
 
     def answer_question(
         self,
@@ -111,68 +119,104 @@ class ProtoAGIReasoner:
 
         # Stage 2: RAPTOR Cardinality Gate C(q) -> {L_0, L_1, L_2}
         raptor_gate = self.indexer.raptor_cardinality_gate(question, list(seed_node_ids))
+        raw_layer = str(raptor_gate.get("target_raptor_layer", 0))
+        raptor_layer_label = raw_layer if raw_layer.upper().startswith("L") else f"L{raw_layer}"
 
-        # Stage 3: Topological Expansion via F_OC Ordinal-Cardinal Mixing
-        candidate_edge_ids: Set[str] = set()
-        for nid in seed_node_ids:
-            for edge in self.hyper.get_incident_edges(nid):
-                candidate_edge_ids.add(edge.id)
+        # Stage 3: Topological Expansion (v0.6.0 Decision-Model Navigator or v0.5.0 static ranking)
+        navigation_trace: Optional[NavigationTrace] = None
+        effective_budget = self.token_budget
 
-        if not candidate_edge_ids and not self.strict_refusal:
-            candidate_edge_ids = set(self.hyper.edges.keys())
-
-        candidate_edges = [
-            self.hyper.get_edge(eid) for eid in candidate_edge_ids if self.hyper.get_edge(eid)
-        ]
-
-        if self.use_mtt_4layer and self.use_normalized_ranking:
-            ranked_with_scores = self.indexer.schedule_normalized_retrieval(
-                candidate_edges=candidate_edges,
-                seed_nodes=list(seed_node_ids),
-                query_text=question,
+        if self.navigator is not None:
+            selected_edges, f_oc_scores, navigation_trace = self.navigator.navigate(
+                hyper=self.hyper,
+                indexer=self.indexer,
+                question=question,
+                seed_node_ids=list(seed_node_ids),
+                max_edges=max_edges,
                 lam=self.lam,
-                use_soft_cosine=True,
+                raptor_layer=raptor_layer_label,
             )
+            if navigation_trace.effective_token_budget:
+                effective_budget = navigation_trace.effective_token_budget
         else:
-            ranked_with_scores = self.indexer.schedule_ordinal_cardinal_retrieval(
-                candidate_edges=candidate_edges,
-                seed_nodes=list(seed_node_ids),
-                alpha=self.alpha,
-                beta=self.beta,
-                query_text=question
+            candidate_edge_ids: Set[str] = set()
+            for nid in seed_node_ids:
+                for edge in self.hyper.get_incident_edges(nid):
+                    candidate_edge_ids.add(edge.id)
+
+            if not candidate_edge_ids and not self.strict_refusal:
+                candidate_edge_ids = set(self.hyper.edges.keys())
+
+            candidate_edges = [
+                self.hyper.get_edge(eid) for eid in candidate_edge_ids if self.hyper.get_edge(eid)
+            ]
+
+            if self.use_mtt_4layer and self.use_normalized_ranking:
+                ranked_with_scores = self.indexer.schedule_normalized_retrieval(
+                    candidate_edges=candidate_edges,
+                    seed_nodes=list(seed_node_ids),
+                    query_text=question,
+                    lam=self.lam,
+                    use_soft_cosine=True,
+                )
+            else:
+                ranked_with_scores = self.indexer.schedule_ordinal_cardinal_retrieval(
+                    candidate_edges=candidate_edges,
+                    seed_nodes=list(seed_node_ids),
+                    alpha=self.alpha,
+                    beta=self.beta,
+                    query_text=question
+                )
+            selected_pairs = self.indexer.select_under_token_budget(
+                ranked_edges=ranked_with_scores,
+                max_edges=max_edges,
+                token_budget=self.token_budget,
             )
-        selected_pairs = self.indexer.select_under_token_budget(
-            ranked_edges=ranked_with_scores,
-            max_edges=max_edges,
-            token_budget=self.token_budget,
-        )
-        selected_edges = [edge for edge, _ in selected_pairs]
-        f_oc_scores = {edge.id: score for edge, score in selected_pairs}
+            selected_edges = [edge for edge, _ in selected_pairs]
+            f_oc_scores = {edge.id: score for edge, score in selected_pairs}
 
-        # Stage 4: Subgraph Slice Construction (`index.php` Step 2: load all connected neighbor nodes + full attributes!)
-        current_graph_slice, minimal_context, active_node_ids = self._build_forensic_graph_slice(
-            seed_node_ids=seed_node_ids,
-            selected_edges=selected_edges,
-            f_oc_scores=f_oc_scores,
-            raptor_gate=raptor_gate
-        )
+        # Stage 4: Subgraph Slice Construction (`index.php` Step 2)
+        if navigation_trace is not None and navigation_trace.early_refused:
+            current_graph_slice = {"nodes": [], "edges": []}
+            minimal_context = navigation_trace.to_think_summary()
+            active_node_ids: List[str] = []
+        else:
+            current_graph_slice, minimal_context, active_node_ids = self._build_forensic_graph_slice(
+                seed_node_ids=seed_node_ids,
+                selected_edges=selected_edges,
+                f_oc_scores=f_oc_scores,
+                raptor_gate=raptor_gate,
+                token_budget_override=effective_budget,
+            )
 
-        # Stage 5: ReAct Forensic Agentic Inference (`index.php` Step 3: [THINK], [REF], [NAT])
-        raw_output, think_b, ref_b, nat_b, combined_answer = self._generate_react_forensic_answer(
-            question=question,
-            current_graph_slice=current_graph_slice,
-            selected_edges=selected_edges,
-            active_boundary_nodes=active_boundary_nodes
-        )
+        # Stage 5: ReAct Forensic Agentic Inference (skipped on verified EARLY_REFUSE)
+        if navigation_trace is not None and navigation_trace.early_refused:
+            refusal_msg = (
+                f"Refusal State (Early Decision Gate): {navigation_trace.refusal_reason}"
+            )
+            think_b = navigation_trace.to_think_summary()
+            ref_b = refusal_msg
+            nat_b = refusal_msg
+            combined_answer = refusal_msg
+            raw_output = f"[THINK] {think_b}\n[REF] {ref_b}\n[NAT] {nat_b}"
+        else:
+            raw_output, think_b, ref_b, nat_b, combined_answer = self._generate_react_forensic_answer(
+                question=question,
+                current_graph_slice=current_graph_slice,
+                selected_edges=selected_edges,
+                active_boundary_nodes=active_boundary_nodes
+            )
+            if navigation_trace is not None:
+                think_b = f"{navigation_trace.to_think_summary()}\n{think_b}".strip()
 
         # Compute AME & GreenAGI Ecological Metrics
         slice_json_str = json.dumps(current_graph_slice, ensure_ascii=False)
-        tokens_used = estimate_bpe_tokens(slice_json_str) + 45
+        tokens_used = (0 if (navigation_trace and navigation_trace.early_refused) else estimate_bpe_tokens(slice_json_str) + 45)
         full_graph_tokens = max(estimate_bpe_tokens(json.dumps(self.hyper.to_dict(), ensure_ascii=False)), tokens_used * 3, 850)
         savings = round(max(0.0, ((full_graph_tokens - tokens_used) / float(full_graph_tokens)) * 100.0), 1)
 
-        stride_info = self.indexer.prime_stride_attention_indices(tokens_used, prime_strides=[2, 3, 5])
-        prime_strided_tokens = stride_info["attended_count"]
+        stride_info = self.indexer.prime_stride_attention_indices(max(tokens_used, 1), prime_strides=[2, 3, 5])
+        prime_strided_tokens = 0 if tokens_used == 0 else stride_info["attended_count"]
 
         energy_3b = round((tokens_used / 1000.0) * WH_PER_1K_3B, 6)
         energy_400b = round((full_graph_tokens / 1000.0) * WH_PER_1K_400B, 6)
@@ -211,7 +255,8 @@ class ProtoAGIReasoner:
             ref_block=ref_b,
             nat_block=nat_b,
             answer=combined_answer,
-            metrics=metrics
+            metrics=metrics,
+            navigation_trace=navigation_trace,
         )
 
     def _parse_question_with_semantic_bridge(
@@ -291,7 +336,8 @@ class ProtoAGIReasoner:
         seed_node_ids: Set[str],
         selected_edges: List[HyperEdge],
         f_oc_scores: Dict[str, float],
-        raptor_gate: Dict[str, Any]
+        raptor_gate: Dict[str, Any],
+        token_budget_override: Optional[int] = None,
     ) -> Tuple[Dict[str, Any], str, List[str]]:
         """
         Implements `index.php` Step 2:
@@ -303,7 +349,8 @@ class ProtoAGIReasoner:
         active_nodes_dicts: List[Dict[str, Any]] = []
         active_edges_dicts: List[Dict[str, Any]] = []
 
-        budget = self.token_budget if (self.token_budget and self.token_budget > 0) else None
+        raw_budget = token_budget_override if token_budget_override is not None else self.token_budget
+        budget = raw_budget if (raw_budget and raw_budget > 0) else None
         used_tokens = 80
         edge_node_order: List[str] = []
 

@@ -1,7 +1,8 @@
 """
 Auto-Hyperontology Package
 Universal n-ary mathematical hyperontologies, OEIS A320228 Ordinal-Cardinal mixing,
-Sabidussi-Vizing prime factorization, and Proto-AGI v4.0 Forensic Reasoning.
+Sabidussi-Vizing prime factorization, Proto-AGI v4.0 Forensic Reasoning, and
+v0.6.0 Decision-Model Hyperontology Navigation.
 """
 
 from auto_hyperontology.core import HyperNode, HyperEdge, BoundaryNode, Hyperontology, normalize_node_weights
@@ -46,6 +47,19 @@ from auto_hyperontology.inspector import (
     print_hyperontology_audit,
     generate_interactive_html,
 )
+from auto_hyperontology.navigator import (
+    NavigationAction,
+    VALID_ACTIONS,
+    NavigationState,
+    NavigationStep,
+    NavigationTrace,
+    verify_proof_carrying_trace,
+    BaseNavigator,
+    HeuristicNavigator,
+    DecisionTreeNavigator,
+    TOPSISNavigator,
+    SystemOneNavigator,
+)
 
 __all__ = [
     "HyperRAG",
@@ -86,4 +100,15 @@ __all__ = [
     "sngram_feature_vector",
     "prime_jump_traverse",
     "lf_classes_compatible",
+    "NavigationAction",
+    "VALID_ACTIONS",
+    "NavigationState",
+    "NavigationStep",
+    "NavigationTrace",
+    "verify_proof_carrying_trace",
+    "BaseNavigator",
+    "HeuristicNavigator",
+    "DecisionTreeNavigator",
+    "TOPSISNavigator",
+    "SystemOneNavigator",
 ]
