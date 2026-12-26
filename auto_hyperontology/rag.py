@@ -1,7 +1,8 @@
 """
 Auto-Hyperontology RAG (Hyper-RAG) Universal Facade
 Provides a clean, corpus-agnostic Python API for building, indexing, distilling,
-visualizing, and querying n-ary mathematical hyperontologies.
+visualizing, navigating (v0.6.0 Decision Models), and querying n-ary mathematical
+hyperontologies.
 Defaults safely to http://localhost:11434 and generic models.
 """
 
@@ -12,6 +13,7 @@ from auto_hyperontology.core import Hyperontology, HyperNode, HyperEdge, Boundar
 from auto_hyperontology.extractor import AutoHyperontologyExtractor, OllamaClient
 from auto_hyperontology.reasoner import ProtoAGIReasoner, ReasoningResult, AMEMetrics
 from auto_hyperontology.topology import TopologicalIndexer
+from auto_hyperontology.navigator import BaseNavigator
 
 
 class HyperRAG:
@@ -31,6 +33,8 @@ class HyperRAG:
         prune_peripheral_attributes: bool = True,
         tau_merge: float = 0.72,
         canonical_merge_on_ingest: bool = True,
+        navigator: Optional[BaseNavigator] = None,
+        strict_no_fallback: Optional[bool] = None,
     ):
         self.model = model
         self.base_url = base_url
@@ -43,10 +47,21 @@ class HyperRAG:
         self.prune_peripheral_attributes = prune_peripheral_attributes
         self.tau_merge = tau_merge
         self.canonical_merge_on_ingest = canonical_merge_on_ingest
+        self.navigator = navigator
         self.last_merge_stats: Dict[str, Any] = {"merged_count": 0, "remaining_edges": 0, "merges": []}
         self.client = OllamaClient(base_url=base_url, model=model, temperature=temperature)
+        if strict_no_fallback is None:
+            is_default_local = base_url.rstrip("/") in ("http://localhost:11434", "http://127.0.0.1:11434")
+            effective_strict = not (is_default_local and not self.client.is_available())
+        else:
+            effective_strict = bool(strict_no_fallback)
+        self.strict_no_fallback = effective_strict
         self.hyper = hyperontology or Hyperontology(name="UserHyperontology")
-        self.extractor = AutoHyperontologyExtractor(ollama_client=self.client, theta_max=theta_max)
+        self.extractor = AutoHyperontologyExtractor(
+            ollama_client=self.client,
+            theta_max=theta_max,
+            strict_no_fallback=self.strict_no_fallback,
+        )
         self.extractor.use_mtt_4layer = use_mtt_4layer
         self.reasoner = ProtoAGIReasoner(
             hyperontology=self.hyper,
@@ -58,7 +73,14 @@ class HyperRAG:
             lam=self.lam,
             token_budget=self.token_budget,
             prune_peripheral_attributes=self.prune_peripheral_attributes,
+            navigator=self.navigator,
         )
+
+    def set_navigator(self, navigator: Optional[BaseNavigator]) -> "HyperRAG":
+        """Attach or swap a v0.6.0 decision-model navigator without re-indexing."""
+        self.navigator = navigator
+        self._refresh_engine()
+        return self
 
     def _refresh_engine(self):
         self.reasoner = ProtoAGIReasoner(
@@ -71,6 +93,7 @@ class HyperRAG:
             lam=self.lam,
             token_budget=self.token_budget,
             prune_peripheral_attributes=self.prune_peripheral_attributes,
+            navigator=self.navigator,
         )
 
     def add_text(self, text: str, domain: Optional[str] = None) -> "HyperRAG":
@@ -166,6 +189,7 @@ class HyperRAG:
             "coprime_labeling_verified": indexer.verify_coprime_adjacency(),
             "a320228_regularity": reg_info,
             "curriculum_counts": {k: len(v) for k, v in curriculum.items()},
+            "navigator": self.navigator.name if self.navigator else "None (v0.5.0 static)",
             "mtt_4layer_stats": {
                 "enabled": self.use_mtt_4layer,
                 "lf_distribution": {

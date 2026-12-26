@@ -28,8 +28,8 @@ PRIMES = [
 OEIS_A320228_SEQ = [1, 0, 0, 0, 0, 1, 1, 2, 6, 16, 59, 265, 1544, 10778, 88168, 805491]
 
 
-def is_prime(n: int) -> bool:
-    if n < 2:
+def _is_prime(n: int) -> bool:
+    if isinstance(n, bool) or not isinstance(n, int) or n < 2:
         return False
     if n in (2, 3):
         return True
@@ -41,6 +41,23 @@ def is_prime(n: int) -> bool:
             return False
         i += 6
     return True
+
+
+def is_prime(n: int) -> bool:
+    return _is_prime(n)
+
+
+def assign_true_primes(hyper_obj: Hyperontology) -> None:
+    """Assign strictly prime integer prime_labels in deterministic sorted node-ID order."""
+    n_needed = len(hyper_obj.nodes)
+    primes: List[int] = []
+    cand = 2
+    while len(primes) < n_needed:
+        if _is_prime(cand):
+            primes.append(cand)
+        cand += 1 if cand == 2 else 2
+    for nid, p in zip(sorted(hyper_obj.nodes.keys()), primes):
+        hyper_obj.nodes[nid].prime_label = p
 
 
 def prime_weight(cardinality: int) -> float:
@@ -84,15 +101,12 @@ class TopologicalIndexer:
         self._assign_crt_keys()
 
     def _assign_coprime_prime_labels(self):
-        sorted_nodes = sorted(
-            self.hyper.nodes.values(),
-            key=lambda n: (n.is_boundary, n.connectivity_degree, n.id),
-            reverse=True
-        )
-        for idx, node in enumerate(sorted_nodes):
-            p_val = PRIMES[idx] if idx < len(PRIMES) else (233 + 2 * idx)
-            self.prime_map[node.id] = p_val
-            node.prime_label = p_val
+        assign_true_primes(self.hyper)
+        self.prime_map = {
+            nid: int(node.prime_label)
+            for nid, node in self.hyper.nodes.items()
+            if node.prime_label is not None
+        }
 
     def _assign_factorization_positions(self):
         sorted_edges = sorted(

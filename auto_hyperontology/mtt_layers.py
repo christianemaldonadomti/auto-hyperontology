@@ -18,6 +18,7 @@ Zero external dependencies beyond Python standard library.
 
 from __future__ import annotations
 
+import functools
 import math
 import re
 from collections import Counter
@@ -362,10 +363,11 @@ def build_psd_similarity_matrix(
     return psd
 
 
+@functools.lru_cache(maxsize=16384)
 def sngram_feature_vector(text: str, n_max: int = 3) -> Dict[str, float]:
     """Builds a sparse feature vector over sn-grams + content unigrams for Soft Cosine."""
-    sng = extract_sngrams(text, n_max=n_max)
-    toks = [t for t in _tokenize_clause(text) if t not in _STOPWORDS_SYN]
+    sng = extract_sngrams(text or "", n_max=n_max)
+    toks = [t for t in _tokenize_clause(text or "") if t not in _STOPWORDS_SYN]
     counts: Counter = Counter()
     for f in sng:
         counts[f] += 1.5  # Higher weight for structural sn-grams
@@ -374,64 +376,66 @@ def sngram_feature_vector(text: str, n_max: int = 3) -> Dict[str, float]:
     return dict(counts)
 
 
+@functools.lru_cache(maxsize=32768)
+def _token_trigrams(tok: str) -> frozenset:
+    s = f"_{tok.lower()}_"
+    return frozenset(s[i:i + 3] for i in range(max(1, len(s) - 2)))
+
+
+def fast_soft_cosine_similarity(
+    vec_a: Dict[str, float],
+    vec_b: Dict[str, float],
+    alpha: float = 0.5,
+    identity_s: bool = False,
+    **kwargs,
+) -> float:
+    if not vec_a or not vec_b:
+        return 0.0
+    norm_a = sum(v * v for v in vec_a.values())
+    norm_b = sum(v * v for v in vec_b.values())
+    if norm_a <= 0.0 or norm_b <= 0.0:
+        return 0.0
+    dot = 0.0
+    unmatched_a = []
+    for ka, va in vec_a.items():
+        if ka in vec_b:
+            dot += va * vec_b[ka]
+        elif not identity_s:
+            unmatched_a.append((ka, va, _token_trigrams(ka)))
+    if not identity_s and unmatched_a:
+        b_tri = [(kb, vb, _token_trigrams(kb)) for kb, vb in vec_b.items()]
+        for _, va, ta in unmatched_a:
+            for _, vb, tb in b_tri:
+                inter = len(ta & tb)
+                if inter == 0:
+                    continue
+                sim = inter / float(len(ta | tb))
+                if sim >= 0.25:
+                    dot += va * vb * sim
+    denom = math.sqrt(norm_a) * math.sqrt(norm_b)
+    return max(0.0, min(1.0, dot / denom)) if denom > 0.0 else 0.0
+
+
 def soft_cosine_similarity(
     vec_a: Dict[str, float],
     vec_b: Dict[str, float],
     alpha: float = 0.5,
     identity_s: bool = False,
     max_features: int = 48,
+    **kwargs,
 ) -> float:
     """
-    Gelbukh & Batyrshin Soft Cosine Similarity:
-      soft_cos_S(a, b) = (a^T S b) / (sqrt(a^T S a) * sqrt(b^T S b))
+    Soft Cosine Similarity using cached character-trigram similarity fallback.
     When `identity_s=True` (S = I), collapses identically to standard cosine similarity.
     """
-    if not vec_a or not vec_b:
-        return 0.0
-
-    # Cap feature union by highest weight to keep O(m^2) instant in pure Python
-    union_scores: Dict[str, float] = {}
-    for k, v in vec_a.items():
-        union_scores[k] = union_scores.get(k, 0.0) + abs(v)
-    for k, v in vec_b.items():
-        union_scores[k] = union_scores.get(k, 0.0) + abs(v)
-
-    features = [
-        k for k, _ in sorted(union_scores.items(), key=lambda kv: kv[1], reverse=True)[:max_features]
-    ]
-    a = [float(vec_a.get(f, 0.0)) for f in features]
-    b = [float(vec_b.get(f, 0.0)) for f in features]
-
-    if identity_s:
-        dot_ab = sum(x * y for x, y in zip(a, b))
-        norm_a = math.sqrt(sum(x * x for x in a))
-        norm_b = math.sqrt(sum(y * y for y in b))
-        if norm_a <= 1e-12 or norm_b <= 1e-12:
-            return 0.0
-        return max(0.0, min(1.0, dot_ab / (norm_a * norm_b)))
-
-    S = build_psd_similarity_matrix(features, alpha=alpha)
-    m = len(features)
-
-    def quad(u: List[float], v: List[float]) -> float:
-        total = 0.0
-        for i in range(m):
-            ui = u[i]
-            if ui == 0.0:
-                continue
-            row = S[i]
-            for j in range(m):
-                vj = v[j]
-                if vj != 0.0:
-                    total += ui * row[j] * vj
-        return total
-
-    num = quad(a, b)
-    den_a = quad(a, a)
-    den_b = quad(b, b)
-    if den_a <= 1e-12 or den_b <= 1e-12:
-        return 0.0
-    return max(0.0, min(1.0, num / (math.sqrt(den_a) * math.sqrt(den_b))))
+    return fast_soft_cosine_similarity(
+        vec_a=vec_a,
+        vec_b=vec_b,
+        alpha=alpha,
+        identity_s=identity_s,
+        max_features=max_features,
+        **kwargs,
+    )
 
 
 # =============================================================================

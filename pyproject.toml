@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "auto-hyperontology"
-version = "0.5.0"
+version = "0.6.3"
 description = "4-Layer Neurosymbolic Hyperontology RAG framework (Sidorov sn-grams, Gelbukh Soft Cosine, Kolesnikova/Mel'cuk MTT Lexical Functions, Ordinal-Cardinal Mixing & CRT Arithmetic) for local LLMs (Ollama)."
 readme = "README.md"
 requires-python = ">=3.9"

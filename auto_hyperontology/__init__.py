@@ -1,12 +1,14 @@
 """
 Auto-Hyperontology Package
 Universal n-ary mathematical hyperontologies, OEIS A320228 Ordinal-Cardinal mixing,
-Sabidussi-Vizing prime factorization, and Proto-AGI v4.0 Forensic Reasoning.
+Sabidussi-Vizing prime factorization, Proto-AGI v4.0 Forensic Reasoning, and
+v0.6.0 Decision-Model Hyperontology Navigation.
 """
 
 from auto_hyperontology.core import HyperNode, HyperEdge, BoundaryNode, Hyperontology, normalize_node_weights
 from auto_hyperontology.topology import (
     TopologicalIndexer,
+    assign_true_primes,
     oeis_a320228_weight,
     f_oc_retrieval_score,
     prime_weight,
@@ -17,6 +19,10 @@ from auto_hyperontology.topology import (
 from auto_hyperontology.extractor import (
     AutoHyperontologyExtractor,
     OllamaClient,
+    JUNK_HEADER_NODES,
+    StrictExtractionError,
+    ollama_generate_stream,
+    run_deterministic_hyperontology_checker,
     greedy_token_bounded_chunk,
     estimate_bpe_tokens,
     sanitize_json_payload,
@@ -36,6 +42,7 @@ from auto_hyperontology.mtt_layers import (
     DEFAULT_CRT_MODULI,
     extract_sngrams,
     build_psd_similarity_matrix,
+    fast_soft_cosine_similarity,
     soft_cosine_similarity,
     sngram_feature_vector,
     prime_jump_traverse,
@@ -46,8 +53,27 @@ from auto_hyperontology.inspector import (
     print_hyperontology_audit,
     generate_interactive_html,
 )
+from auto_hyperontology.navigator import (
+    NavigationAction,
+    VALID_ACTIONS,
+    NavigationState,
+    NavigationStep,
+    NavigationTrace,
+    is_trace_refused,
+    verify_proof_carrying_trace,
+    BaseNavigator,
+    HeuristicNavigator,
+    DecisionTreeNavigator,
+    TOPSISNavigator,
+    SystemOneNavigator,
+    ProvenanceAnchoredHybridRetriever,
+    HyperOnto2HopBridgeRetriever,
+)
+
+__version__ = "0.6.3"
 
 __all__ = [
+    "__version__",
     "HyperRAG",
     "HyperNode",
     "HyperEdge",
@@ -55,6 +81,7 @@ __all__ = [
     "Hyperontology",
     "normalize_node_weights",
     "TopologicalIndexer",
+    "assign_true_primes",
     "oeis_a320228_weight",
     "f_oc_retrieval_score",
     "prime_weight",
@@ -63,6 +90,10 @@ __all__ = [
     "OEIS_A320228_SEQ",
     "AutoHyperontologyExtractor",
     "OllamaClient",
+    "JUNK_HEADER_NODES",
+    "StrictExtractionError",
+    "ollama_generate_stream",
+    "run_deterministic_hyperontology_checker",
     "greedy_token_bounded_chunk",
     "estimate_bpe_tokens",
     "sanitize_json_payload",
@@ -82,8 +113,23 @@ __all__ = [
     "DEFAULT_CRT_MODULI",
     "extract_sngrams",
     "build_psd_similarity_matrix",
+    "fast_soft_cosine_similarity",
     "soft_cosine_similarity",
     "sngram_feature_vector",
     "prime_jump_traverse",
     "lf_classes_compatible",
+    "NavigationAction",
+    "VALID_ACTIONS",
+    "NavigationState",
+    "NavigationStep",
+    "NavigationTrace",
+    "is_trace_refused",
+    "verify_proof_carrying_trace",
+    "BaseNavigator",
+    "HeuristicNavigator",
+    "DecisionTreeNavigator",
+    "TOPSISNavigator",
+    "SystemOneNavigator",
+    "ProvenanceAnchoredHybridRetriever",
+    "HyperOnto2HopBridgeRetriever",
 ]
