@@ -22,6 +22,8 @@ and every traversal emits a deterministic Proof-Carrying NavigationTrace.
 from __future__ import annotations
 
 import math
+import re
+from collections import Counter
 from dataclasses import dataclass, field, asdict
 from enum import Enum
 from typing import Any, Dict, List, Optional, Sequence, Set, Tuple
@@ -29,7 +31,7 @@ from typing import Any, Dict, List, Optional, Sequence, Set, Tuple
 import requests
 
 from auto_hyperontology.core import HyperEdge, Hyperontology
-from auto_hyperontology.extractor import estimate_bpe_tokens
+from auto_hyperontology.extractor import estimate_bpe_tokens, resolve_edge_doc_ids
 from auto_hyperontology.mtt_layers import (
     CRTCongruenceEncoder,
     DEFAULT_CRT_MODULI,
@@ -107,6 +109,19 @@ class NavigationTrace:
     verified: bool = False
     verification_errors: List[str] = field(default_factory=list)
 
+    @property
+    def refused(self) -> bool:
+        if self.early_refused:
+            return True
+        final_act = str(self.final_action or "").upper()
+        if "EARLY_REFUSE" in final_act or final_act == "REFUSE":
+            return True
+        for st in (self.steps or []):
+            act = str(getattr(st, "action", "") or "").upper()
+            if "EARLY_REFUSE" in act or act == "REFUSE":
+                return True
+        return False
+
     def to_think_summary(self) -> str:
         lines = [
             f"[NAVIGATOR: {self.navigator_name} | hops={len(self.steps)}/{self.max_hops} "
@@ -122,6 +137,23 @@ class NavigationTrace:
         if self.early_refused:
             lines.append(f"  [EARLY_REFUSE] {self.refusal_reason}")
         return "\n".join(lines)
+
+
+def is_trace_refused(trace: Any, selected_edges: Optional[Sequence[Any]] = None) -> bool:
+    if hasattr(trace, "refused") and isinstance(getattr(trace, "refused"), bool):
+        if trace.refused:
+            return True
+        if selected_edges is not None and len(selected_edges) == 0:
+            return True
+        return False
+    steps = getattr(trace, "steps", None) or []
+    for st in steps:
+        act = str(getattr(st, "action", "") or "").upper()
+        if "EARLY_REFUSE" in act or act == "REFUSE":
+            return True
+    if selected_edges is not None and len(selected_edges) == 0:
+        return True
+    return False
 
 
 def verify_proof_carrying_trace(
@@ -598,3 +630,416 @@ class SystemOneNavigator(TOPSISNavigator):
         # Deterministic safe fallback when /v1/systemone is unavailable
         action, rationale = super().decide(state, question)
         return action, f"[fallback->DecisionTree] {rationale}"
+
+
+_BM25_STOPWORDS: Set[str] = {
+    "the", "a", "an", "of", "to", "in", "on", "at", "for", "with", "by", "from",
+    "is", "are", "was", "were", "be", "been", "being", "that", "this", "these",
+    "those", "as", "it", "its", "or", "and", "but", "not", "do", "does", "did",
+    "can", "could", "would", "should", "may", "might", "what", "which", "how",
+    "when", "where", "who", "whom", "why", "whether", "into", "than", "then",
+    "have", "has", "had", "we", "our", "their", "they", "there", "between",
+}
+
+
+def _bm25_tokenize(text: str) -> List[str]:
+    return [
+        tok for tok in re.findall(r"[a-z0-9]+", (text or "").lower())
+        if len(tok) >= 2 and tok not in _BM25_STOPWORDS
+    ]
+
+
+class _BM25Index:
+    """Zero-dependency pure-Python BM25 index (k1=1.5, b=0.75) over provenance texts."""
+
+    def __init__(self, doc_texts: Dict[str, str], k1: float = 1.5, b: float = 0.75):
+        self.k1 = float(k1)
+        self.b = float(b)
+        self.doc_ids: List[str] = [str(k) for k in doc_texts.keys()]
+        self.doc_tfs: Dict[str, Counter] = {}
+        self.doc_lens: Dict[str, int] = {}
+        df: Counter = Counter()
+
+        for raw_k, raw_txt in doc_texts.items():
+            did = str(raw_k)
+            toks = _bm25_tokenize(raw_txt or "")
+            tf = Counter(toks)
+            self.doc_tfs[did] = tf
+            self.doc_lens[did] = len(toks)
+            for term in tf.keys():
+                df[term] += 1
+
+        n_docs = len(self.doc_ids)
+        self.avgdl: float = (
+            (sum(self.doc_lens.values()) / float(n_docs)) if n_docs > 0 else 1.0
+        ) or 1.0
+        self.idf: Dict[str, float] = {
+            term: math.log(1.0 + (n_docs - freq + 0.5) / (freq + 0.5))
+            for term, freq in df.items()
+        }
+
+    def rank(self, query: str, top_k: int = 10) -> List[Tuple[str, float]]:
+        if not self.doc_ids:
+            return []
+        q_tokens = _bm25_tokenize(query)
+        if not q_tokens:
+            return [(did, 0.0) for did in self.doc_ids[:top_k]]
+
+        scored: List[Tuple[str, float]] = []
+        for did in self.doc_ids:
+            tf_map = self.doc_tfs[did]
+            dl = self.doc_lens[did]
+            denom_norm = self.k1 * (1.0 - self.b + self.b * (dl / self.avgdl))
+            s = 0.0
+            for term in q_tokens:
+                tf = tf_map.get(term, 0)
+                if tf <= 0:
+                    continue
+                idf_val = self.idf.get(term, 0.0)
+                s += idf_val * ((tf * (self.k1 + 1.0)) / (tf + denom_norm))
+            scored.append((did, s))
+
+        scored.sort(key=lambda item: (-item[1], item[0]))
+        return scored[: max(1, int(top_k))]
+
+
+def _resolve_edge_docs_for_retriever(
+    hyper: Hyperontology,
+    edge: HyperEdge,
+    known_doc_ids: Set[str],
+) -> List[str]:
+    direct = resolve_edge_doc_ids(edge, known_doc_ids)
+    if direct:
+        return direct
+
+    node_doc_sets: List[Set[str]] = []
+    for nid in edge.nodes:
+        node = hyper.get_node(nid)
+        if node is None:
+            continue
+        ndocs: Set[str] = set()
+        for dom in (node.domains or []):
+            s_dom = str(dom).strip()
+            if s_dom in known_doc_ids:
+                ndocs.add(s_dom)
+        for p_entry in (node.provenance or []):
+            if isinstance(p_entry, dict):
+                for key in ("doc_id", "pmid", "source_id"):
+                    val = p_entry.get(key)
+                    if val is not None and str(val).strip() in known_doc_ids:
+                        ndocs.add(str(val).strip())
+        if ndocs:
+            node_doc_sets.append(ndocs)
+
+    if not node_doc_sets:
+        return []
+    common = set.intersection(*node_doc_sets)
+    if common:
+        return sorted(common)
+    return sorted(set.union(*node_doc_sets))
+
+
+class ProvenanceAnchoredHybridRetriever:
+    """
+    Provenance-anchored dominant-document retriever combining navigator reciprocal-rank
+    graph voting with pure-Python BM25 lexical scoring and dual refusal gating
+    (`nav_refused` or `top1_bm25 < tau_bm25`).
+    """
+
+    def __init__(
+        self,
+        hyper: Hyperontology,
+        doc_texts: Dict[str, str],
+        w_bm25: float = 0.55,
+        w_graph: float = 0.45,
+        tau_bm25: float = 10.0,
+        max_edges: int = 4,
+        k1: float = 1.5,
+        b: float = 0.75,
+    ):
+        self.hyper = hyper
+        self.doc_texts: Dict[str, str] = {str(k): str(v) for k, v in (doc_texts or {}).items()}
+        self.known_doc_ids: Set[str] = set(self.doc_texts.keys())
+        self.w_bm25 = float(w_bm25)
+        self.w_graph = float(w_graph)
+        self.tau_bm25 = float(tau_bm25)
+        self.max_edges = max(1, int(max_edges))
+        self._bm25 = _BM25Index(self.doc_texts, k1=k1, b=b)
+
+        self.edge_to_docs: Dict[str, List[str]] = {}
+        self.doc_to_edges: Dict[str, List[HyperEdge]] = {did: [] for did in self.doc_texts}
+        for edge in self.hyper.edges.values():
+            dids = _resolve_edge_docs_for_retriever(self.hyper, edge, self.known_doc_ids)
+            self.edge_to_docs[edge.id] = dids
+            for did in dids:
+                self.doc_to_edges.setdefault(did, []).append(edge)
+
+    def bm25_rank(self, question: str, top_k: int = 10) -> List[Tuple[str, float]]:
+        return self._bm25.rank(question, top_k=top_k)
+
+    def _get_edge_docs(self, edge: HyperEdge) -> List[str]:
+        cached = self.edge_to_docs.get(edge.id)
+        if cached is not None:
+            return cached
+        return _resolve_edge_docs_for_retriever(self.hyper, edge, self.known_doc_ids)
+
+    def retrieve(
+        self,
+        question: str,
+        nav_edges: Sequence[Any],
+        nav_refused: bool = False,
+    ) -> Dict[str, Any]:
+        bm25_top = self.bm25_rank(question, top_k=10)
+        top1_bm25 = float(bm25_top[0][1]) if bm25_top else 0.0
+
+        if bool(nav_refused) or (self.tau_bm25 > 0.0 and top1_bm25 < self.tau_bm25):
+            return {
+                "refused": True,
+                "doc_id": None,
+                "evidence": "",
+                "edges": [],
+                "top1_bm25": top1_bm25,
+            }
+
+        g_raw: Dict[str, float] = {}
+        resolved_nav_edges: List[HyperEdge] = []
+        for rank, item in enumerate(nav_edges or []):
+            edge = item if isinstance(item, HyperEdge) else self.hyper.get_edge(str(item))
+            if edge is None:
+                continue
+            resolved_nav_edges.append(edge)
+            for did in self._get_edge_docs(edge):
+                g_raw[did] = g_raw.get(did, 0.0) + (1.0 / (rank + 1.0))
+
+        b_raw: Dict[str, float] = {
+            did: float(sc) for did, sc in bm25_top[:5] if sc > 0.0
+        }
+
+        candidate_docs = set(g_raw.keys()) | set(b_raw.keys())
+        if not candidate_docs and bm25_top:
+            candidate_docs = {bm25_top[0][0]}
+        if not candidate_docs:
+            return {
+                "refused": True,
+                "doc_id": None,
+                "evidence": "",
+                "edges": [],
+                "top1_bm25": top1_bm25,
+            }
+
+        max_g = max(g_raw.values(), default=0.0)
+        max_b = max(b_raw.values(), default=0.0)
+
+        fused_scores: Dict[str, float] = {}
+        for did in candidate_docs:
+            b_norm = (b_raw.get(did, 0.0) / max_b) if max_b > 0.0 else 0.0
+            g_norm = (g_raw.get(did, 0.0) / max_g) if max_g > 0.0 else 0.0
+            fused_scores[did] = self.w_bm25 * b_norm + self.w_graph * g_norm
+
+        dom_doc = max(
+            candidate_docs,
+            key=lambda d: (fused_scores[d], g_raw.get(d, 0.0), b_raw.get(d, 0.0), d),
+        )
+
+        dom_edges: List[HyperEdge] = []
+        seen_eids: Set[str] = set()
+        for e in resolved_nav_edges:
+            if dom_doc in self._get_edge_docs(e) and e.id not in seen_eids:
+                dom_edges.append(e)
+                seen_eids.add(e.id)
+                if len(dom_edges) >= self.max_edges:
+                    break
+        if len(dom_edges) < self.max_edges:
+            for e in self.doc_to_edges.get(dom_doc, []):
+                if e.id not in seen_eids:
+                    dom_edges.append(e)
+                    seen_eids.add(e.id)
+                    if len(dom_edges) >= self.max_edges:
+                        break
+
+        prov_text = self.doc_texts.get(dom_doc, "")
+        edge_lines = [
+            f"- [{e.id}] ({e.relation_type}: {e.relation}) connects {e.nodes}: {e.notes}"
+            for e in dom_edges
+        ]
+        parts = [f"[Document {dom_doc}]\n{prov_text}".strip()]
+        if edge_lines:
+            parts.append("[Anchored Hyperedges]\n" + "\n".join(edge_lines))
+        evidence = "\n\n".join(p for p in parts if p)
+
+        return {
+            "refused": False,
+            "doc_id": dom_doc,
+            "provenance_text": prov_text,
+            "evidence": evidence,
+            "edges": dom_edges,
+            "top1_bm25": top1_bm25,
+            "fused_scores": fused_scores,
+        }
+
+
+class HyperOnto2HopBridgeRetriever:
+    """
+    Cross-document 2-hop synthesis retriever discovering primary + implicit bridge-linked
+    provenance documents via degree-bounded shared hyperontology nodes (`2 <= doc_degree <= 10`).
+    """
+
+    def __init__(
+        self,
+        hyper: Hyperontology,
+        doc_texts: Dict[str, str],
+        k1: float = 1.5,
+        b: float = 0.75,
+    ):
+        self.hyper = hyper
+        self.doc_texts: Dict[str, str] = {str(k): str(v) for k, v in (doc_texts or {}).items()}
+        self.known_doc_ids: Set[str] = set(self.doc_texts.keys())
+        self._bm25 = _BM25Index(self.doc_texts, k1=k1, b=b)
+
+        self.doc_to_nodes: Dict[str, Set[str]] = {did: set() for did in self.doc_texts}
+        self.node_to_docs: Dict[str, Set[str]] = {}
+        self.doc_to_edges: Dict[str, List[HyperEdge]] = {did: [] for did in self.doc_texts}
+
+        for edge in self.hyper.edges.values():
+            dids = _resolve_edge_docs_for_retriever(self.hyper, edge, self.known_doc_ids)
+            for did in dids:
+                self.doc_to_edges.setdefault(did, []).append(edge)
+                for nid in edge.nodes:
+                    self.doc_to_nodes.setdefault(did, set()).add(nid)
+                    self.node_to_docs.setdefault(nid, set()).add(did)
+
+        for nid, node in self.hyper.nodes.items():
+            for dom in (node.domains or []):
+                s_dom = str(dom).strip()
+                if s_dom in self.known_doc_ids:
+                    self.doc_to_nodes[s_dom].add(nid)
+                    self.node_to_docs.setdefault(nid, set()).add(s_dom)
+            for p_entry in (node.provenance or []):
+                if isinstance(p_entry, dict):
+                    for key in ("doc_id", "pmid", "source_id"):
+                        val = p_entry.get(key)
+                        if val is not None and str(val).strip() in self.known_doc_ids:
+                            did = str(val).strip()
+                            self.doc_to_nodes[did].add(nid)
+                            self.node_to_docs.setdefault(nid, set()).add(did)
+
+    def bm25_rank(self, question: str, top_k: int = 10) -> List[Tuple[str, float]]:
+        return self._bm25.rank(question, top_k=top_k)
+
+    def _score_nodes_against_query(self, question: str) -> Dict[str, float]:
+        q_low = (question or "").lower()
+        q_toks = set(_bm25_tokenize(question))
+        scores: Dict[str, float] = {}
+
+        for nid, node in self.hyper.nodes.items():
+            id_phrase = nid.replace("_", " ").lower().strip()
+            name_phrase = (node.name or "").lower().strip()
+            exact = 0.0
+            if len(name_phrase) >= 3 and name_phrase in q_low:
+                exact = 1.0
+            elif len(id_phrase) >= 3 and id_phrase in q_low:
+                exact = 1.0
+
+            n_toks = set(
+                _bm25_tokenize(
+                    f"{id_phrase} {name_phrase} {' '.join(node.labels)} {' '.join(node.aliases)}"
+                )
+            )
+            tok_overlap = (len(n_toks & q_toks) / float(len(n_toks))) if n_toks else 0.0
+            scores[nid] = max(exact, tok_overlap)
+
+        return scores
+
+    def retrieve_pair(self, question: str) -> Dict[str, Any]:
+        if not self.doc_texts:
+            return {"doc_ids": [], "shared_bridge_nodes": [], "evidence": ""}
+
+        node_q_score = self._score_nodes_against_query(question)
+        bm25_all = dict(self.bm25_rank(question, top_k=max(10, len(self.doc_texts))))
+
+        # Hop 1: Hybrid primary doc selection (0.60 * BM25_norm + 0.40 * NodeOverlap_norm)
+        max_b1 = max(bm25_all.values(), default=0.0)
+        no_raw: Dict[str, float] = {
+            did: sum(node_q_score.get(nid, 0.0) for nid in self.doc_to_nodes.get(did, ()))
+            for did in self.doc_texts
+        }
+        max_no = max(no_raw.values(), default=0.0)
+
+        hop1_scores: Dict[str, float] = {}
+        for did in self.doc_texts:
+            b_norm = (bm25_all.get(did, 0.0) / max_b1) if max_b1 > 0.0 else 0.0
+            no_norm = (no_raw.get(did, 0.0) / max_no) if max_no > 0.0 else 0.0
+            hop1_scores[did] = 0.60 * b_norm + 0.40 * no_norm
+
+        doc_1 = max(
+            self.doc_texts.keys(),
+            key=lambda d: (hop1_scores[d], bm25_all.get(d, 0.0), no_raw.get(d, 0.0), d),
+        )
+
+        if len(self.doc_texts) == 1:
+            return {
+                "doc_ids": [doc_1],
+                "shared_bridge_nodes": [],
+                "evidence": f"[Document {doc_1}]\n{self.doc_texts[doc_1]}",
+            }
+
+        # Hop 2: Degree-bounded bridge hop across doc_1's nodes with 2 <= doc_degree <= 10
+        rem_docs = [d for d in self.doc_texts.keys() if d != doc_1]
+        bridge_raw: Dict[str, float] = {d: 0.0 for d in rem_docs}
+        for nid in self.doc_to_nodes.get(doc_1, set()):
+            docs_with_nid = self.node_to_docs.get(nid, set())
+            doc_degree = len(docs_with_nid)
+            if 2 <= doc_degree <= 10:
+                w = (2.5 * node_q_score.get(nid, 0.0) + 0.15) / float(doc_degree - 1)
+                for nb in docs_with_nid:
+                    if nb != doc_1 and nb in bridge_raw:
+                        bridge_raw[nb] += w
+
+        max_bridge = max(bridge_raw.values(), default=0.0)
+        max_b2 = max((bm25_all.get(d, 0.0) for d in rem_docs), default=0.0)
+
+        hop2_scores: Dict[str, float] = {}
+        for d in rem_docs:
+            br_norm = (bridge_raw[d] / max_bridge) if max_bridge > 0.0 else 0.0
+            bm_norm = (bm25_all.get(d, 0.0) / max_b2) if max_b2 > 0.0 else 0.0
+            hop2_scores[d] = 0.70 * br_norm + 0.30 * bm_norm
+
+        doc_2 = max(
+            rem_docs,
+            key=lambda d: (hop2_scores[d], bridge_raw[d], bm25_all.get(d, 0.0), d),
+        )
+
+        shared = sorted(self.doc_to_nodes.get(doc_1, set()) & self.doc_to_nodes.get(doc_2, set()))
+        shared_set = set(shared)
+
+        bridge_edges: List[HyperEdge] = []
+        seen_eids: Set[str] = set()
+        for did in (doc_1, doc_2):
+            for e in self.doc_to_edges.get(did, []):
+                if e.id not in seen_eids and (not shared_set or (set(e.nodes) & shared_set)):
+                    bridge_edges.append(e)
+                    seen_eids.add(e.id)
+                    if len(bridge_edges) >= 6:
+                        break
+            if len(bridge_edges) >= 6:
+                break
+
+        evidence_parts = [
+            f"[Document {doc_1}]\n{self.doc_texts.get(doc_1, '')}".strip(),
+            f"[Document {doc_2}]\n{self.doc_texts.get(doc_2, '')}".strip(),
+        ]
+        if shared:
+            evidence_parts.append(f"[Shared Bridge Nodes]\n{', '.join(shared)}")
+        if bridge_edges:
+            edge_lines = [
+                f"- [{e.id}] ({e.relation_type}: {e.relation}) connects {e.nodes}: {e.notes}"
+                for e in bridge_edges
+            ]
+            evidence_parts.append("[Bridge Hyperedges]\n" + "\n".join(edge_lines))
+
+        return {
+            "doc_ids": [doc_1, doc_2],
+            "shared_bridge_nodes": shared,
+            "bridge_edges": bridge_edges,
+            "evidence": "\n\n".join(p for p in evidence_parts if p),
+        }

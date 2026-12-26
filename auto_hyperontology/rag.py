@@ -34,6 +34,7 @@ class HyperRAG:
         tau_merge: float = 0.72,
         canonical_merge_on_ingest: bool = True,
         navigator: Optional[BaseNavigator] = None,
+        strict_no_fallback: Optional[bool] = None,
     ):
         self.model = model
         self.base_url = base_url
@@ -49,8 +50,18 @@ class HyperRAG:
         self.navigator = navigator
         self.last_merge_stats: Dict[str, Any] = {"merged_count": 0, "remaining_edges": 0, "merges": []}
         self.client = OllamaClient(base_url=base_url, model=model, temperature=temperature)
+        if strict_no_fallback is None:
+            is_default_local = base_url.rstrip("/") in ("http://localhost:11434", "http://127.0.0.1:11434")
+            effective_strict = not (is_default_local and not self.client.is_available())
+        else:
+            effective_strict = bool(strict_no_fallback)
+        self.strict_no_fallback = effective_strict
         self.hyper = hyperontology or Hyperontology(name="UserHyperontology")
-        self.extractor = AutoHyperontologyExtractor(ollama_client=self.client, theta_max=theta_max)
+        self.extractor = AutoHyperontologyExtractor(
+            ollama_client=self.client,
+            theta_max=theta_max,
+            strict_no_fallback=self.strict_no_fallback,
+        )
         self.extractor.use_mtt_4layer = use_mtt_4layer
         self.reasoner = ProtoAGIReasoner(
             hyperontology=self.hyper,
