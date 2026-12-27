@@ -355,10 +355,12 @@ class AutoHyperontologyExtractor:
         ollama_client: Optional[OllamaClient] = None,
         theta_max: int = 3000,
         strict_no_fallback: bool = True,
+        system_prompt: Optional[str] = None,
     ):
         self.client = ollama_client or OllamaClient()
         self.theta_max = theta_max
         self.strict_no_fallback = bool(strict_no_fallback)
+        self.system_prompt = system_prompt if system_prompt is not None else EXTRACTION_SYSTEM_PROMPT
         self.use_mtt_4layer = True
         self.lf_canonicalizer = LexicalFunctionCanonicalizer()
         self.mtt_extraction_stats: Dict[str, int] = {
@@ -418,7 +420,7 @@ class AutoHyperontologyExtractor:
             try:
                 raw_out = self.client.generate(
                     prompt=prompt,
-                    system_prompt=EXTRACTION_SYSTEM_PROMPT,
+                    system_prompt=self.system_prompt,
                     num_ctx=6144,
                     num_predict=2560,
                 )
@@ -438,7 +440,7 @@ class AutoHyperontologyExtractor:
             try:
                 raw_out = self.client.generate(
                     prompt=prompt,
-                    system_prompt=EXTRACTION_SYSTEM_PROMPT,
+                    system_prompt=self.system_prompt,
                     num_ctx=6144,
                     num_predict=2560,
                 )

@@ -1,0 +1,329 @@
+"""
+100% offline unit tests for Auto-Hyperontology v0.6.3 general-domain multi-hop
+validation harness (`general_domain_benchmark.py`), CLI dry-run, and Colab notebook.
+"""
+
+from __future__ import annotations
+
+import ast
+import csv
+import importlib.util
+import json
+import subprocess
+import sys
+from pathlib import Path
+from unittest.mock import patch
+
+import pytest
+
+from auto_hyperontology import (
+    HyperEdge,
+    HyperNode,
+    Hyperontology,
+    OllamaClient,
+    PrecisionIDFSeedGrounder,
+    TopologicalIndexer,
+    classify_hop_visibility,
+    compile_general_domain_hyperontology,
+    compute_similarity_weights,
+    normalize_multihop_records,
+    run_general_domain_benchmark,
+    score_qa_prediction,
+    validate_rocm_model_tag,
+)
+from auto_hyperontology.general_domain_benchmark import (
+    build_navigator,
+    build_oos_items,
+    extract_final_answer,
+    normalize_qa_answer,
+)
+
+REPO_ROOT = Path(__file__).resolve().parents[1]
+
+
+def _load_cli_module():
+    cli_path = REPO_ROOT / "examples" / "run_general_domain_multihop_benchmark.py"
+    spec = importlib.util.spec_from_file_location("gd_cli", cli_path)
+    assert spec is not None and spec.loader is not None
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
+def test_hotpotqa_and_2wiki_normalization_and_hop_visibility():
+    # 1. HuggingFace dict-of-lists HotpotQA format (bridge + comparison)
+    hf_records = [
+        {
+            "id": "hq_bridge_1",
+            "question": "Which studio produced the film directed by the creator of Starlight Alley?",
+            "answer": "Nova Pictures",
+            "type": "bridge",
+            "context": {
+                "title": ["Starlight Alley", "Orbit Horizon (film)", "Unrelated Distractor"],
+                "sentences": [
+                    ["Starlight Alley was created by Elena Vance in 2018."],
+                    ["Orbit Horizon was directed by Elena Vance and produced by Nova Pictures."],
+                    ["A recipe for sourdough bread uses flour and water."],
+                ],
+            },
+            "supporting_facts": {
+                "title": ["Starlight Alley", "Orbit Horizon (film)"],
+                "sent_id": [0, 0],
+            },
+        },
+        {
+            "id": "hq_comp_1",
+            "question": "Were both Kepler Observatory and Palomar Observatory built in the twentieth century?",
+            "answer": "yes",
+            "type": "comparison",
+            "context": {
+                "title": ["Kepler Observatory", "Palomar Observatory"],
+                "sentences": [
+                    ["Kepler Observatory opened in 1965."],
+                    ["Palomar Observatory began operating in 1949."],
+                ],
+            },
+            "supporting_facts": {
+                "title": ["Kepler Observatory", "Palomar Observatory"],
+                "sent_id": [0, 0],
+            },
+        },
+    ]
+
+    docs_hf, items_hf = normalize_multihop_records(
+        hf_records,
+        dataset_name="hotpotqa",
+        max_questions=10,
+        max_distractors_per_q=1,
+        seed=7,
+    )
+    assert len(items_hf) == 2
+    by_type = {it.question_type: it for it in items_hf}
+    assert by_type["bridge"].hop_visibility == "Implicit_Bridge_2Hop"
+    assert by_type["comparison"].hop_visibility == "Explicit_2Hop"
+    assert len(by_type["bridge"].gold_supporting_doc_ids) == 2
+    assert len(docs_hf) == 5  # 4 gold paragraphs + 1 distractor
+
+    # 2. Raw JSON list-of-pairs 2WikiMultiHopQA format
+    raw_2wiki = [
+        {
+            "_id": "2w_01",
+            "question": "Where was the composer of Alpine Sonata born?",
+            "answer": "Vienna",
+            "type": "compositional",
+            "context": [
+                ["Alpine Sonata", ["Alpine Sonata was composed by Anton Berg."]],
+                ["Anton Berg", ["Anton Berg was born in Vienna in 1885."]],
+            ],
+            "supporting_facts": [["Alpine Sonata", 0], ["Anton Berg", 0]],
+        }
+    ]
+    docs_2w, items_2w = normalize_multihop_records(raw_2wiki, dataset_name="2wikimultihopqa", max_questions=5)
+    assert len(items_2w) == 1
+    assert items_2w[0].dataset == "2wikimultihopqa"
+    assert items_2w[0].hop_visibility == "Implicit_Bridge_2Hop"
+    assert len(docs_2w) == 2
+
+    assert classify_hop_visibility(
+        "Compare Mount Etna and Mount Stromboli elevations.",
+        ["Mount Etna", "Mount Stromboli"],
+        question_type="bridge",
+    ) == "Explicit_2Hop"
+
+    oos = build_oos_items(n_oos=20)
+    assert len(oos) == 20
+    assert all(x.scope == "OUT_OF_SCOPE" and x.gold_answer == "REFUSE" for x in oos)
+
+
+def test_qa_metrics_em_f1_swf1_and_refusal():
+    assert normalize_qa_answer("The Alenia Spazio, Inc.") == "alenia spazio inc"
+    ans, ref = extract_final_answer("<think>reasoning</think>\nFINAL_ANSWER: Alenia Spazio")
+    assert (ans, ref) == ("Alenia Spazio", False)
+
+    ans_r, ref_r = extract_final_answer("FINAL_ANSWER: INSUFFICIENT_EVIDENCE")
+    assert ref_r is True and ans_r == "REFUSE"
+
+    # Exact match & partial token F1
+    s_exact = score_qa_prediction("The Alenia Spazio", False, "Alenia Spazio", "IN_SCOPE")
+    assert s_exact["em"] == 1.0 and s_exact["f1"] == 1.0 and s_exact["false_refused"] == 0.0
+
+    s_partial = score_qa_prediction("Limestone Pier", False, "Limestone Pier Counterweights", "IN_SCOPE")
+    assert s_partial["em"] == 0.0 and 0.7 < s_partial["f1"] < 0.9
+
+    # Polarity guard for yes/no
+    s_pol = score_qa_prediction("yes definitely", False, "yes", "IN_SCOPE")
+    assert s_pol["f1"] == 0.0
+
+    # OOS refusal reward vs. false-refusal penalty
+    s_oos_ok = score_qa_prediction("REFUSE", True, "REFUSE", "OUT_OF_SCOPE")
+    assert s_oos_ok["oos_refused"] == 1.0 and s_oos_ok["f1"] == 1.0
+    s_false_ref = score_qa_prediction("REFUSE", True, "Alenia Spazio", "IN_SCOPE")
+    assert s_false_ref["false_refused"] == 1.0 and s_false_ref["f1"] == 0.0
+
+    # Duplicate questions reduce SoftCard below N
+    qs = [
+        "Which company built the antenna on the Cassini spacecraft?",
+        "Which company built the antenna on the Cassini spacecraft?",
+        "What melting phenomenon occurs at the Mariana Trench subduction zone?",
+        "Did Baroque fugue originate earlier than Classical sonata form?",
+    ]
+    sw = compute_similarity_weights(qs, width_factor=0.2)
+    assert len(sw["weights"]) == 4
+    assert sw["soft_card"] < 4.0
+    assert sw["weights"][0] < sw["weights"][2]
+
+
+def test_rocm_hardware_guardrail_rejects_mlx_and_nvfp4():
+    assert validate_rocm_model_tag("qwen4:latest") == "qwen4:latest"
+    assert validate_rocm_model_tag("qwen3:4b-instruct-2507-q4_K_M") == "qwen3:4b-instruct-2507-q4_K_M"
+    assert validate_rocm_model_tag("nimble-v3:9b-q4_K_M") == "nimble-v3:9b-q4_K_M"
+
+    for bad_tag in (
+        "nemotron-3.5-decision:latest",
+        "llama-3.2-mlx:4bit",
+        "qwen3-30b-nvfp4",
+        "model-fp4-quant",
+        "",
+    ):
+        with pytest.raises(ValueError):
+            validate_rocm_model_tag(bad_tag)
+
+
+def test_precision_idf_seed_grounder_caps_super_hubs():
+    hyper = Hyperontology(name="SuperHubTest")
+    # 200 nodes sharing super-hub token "commonhub" + 1 specific node "magnetosphere"
+    for i in range(200):
+        hyper.add_node(HyperNode(id=f"n_item_{i:03d}", name=f"Commonhub Entity {i}"))
+    hyper.add_node(HyperNode(id="n_specific_target", name="Saturnian Magnetosphere"))
+    hyper.add_edge(
+        HyperEdge(
+            id="e_link",
+            nodes=["n_item_000", "n_specific_target"],
+            relation="observes",
+            notes="Instrument observes the Saturnian magnetosphere environment.",
+        )
+    )
+    TopologicalIndexer(hyper)
+
+    grounder = PrecisionIDFSeedGrounder(hyper, max_node_df_frac=0.08, max_node_df_abs=40, max_seeds=6)
+    seeds = grounder.extract_seeds("Which commonhub entity observes the saturnian magnetosphere?")
+    assert "n_specific_target" in seeds
+    # Super-hub token matches 200 nodes (> max_df_limit=16), so generic items are not flooded in
+    assert len(seeds) == 1
+
+
+def test_end_to_end_offline_general_domain_benchmark_harness(tmp_path: Path):
+    cli = _load_cli_module()
+    doc_texts, items, mock_payloads = cli.build_offline_synthetic_suite()
+
+    recorded_kwargs: list[dict] = []
+    client = OllamaClient(base_url="http://127.0.0.1:9", model="qwen4:latest", timeout=(5, 5))
+
+    def _fake_generate(prompt, system_prompt=None, **kwargs):
+        recorded_kwargs.append(kwargs)
+        for text, payload in mock_payloads.items():
+            if text in prompt:
+                return json.dumps(payload)
+        raise RuntimeError("No synthetic fixture matched prompt")
+
+    with patch.object(client, "generate", side_effect=_fake_generate):
+        hyper, audit = compile_general_domain_hyperontology(
+            doc_texts=doc_texts,
+            client=client,
+            out_dir=tmp_path,
+            checkpoint_every=4,
+            retry_deficient=False,
+            strict_audit=True,
+        )
+
+    assert audit["passed"] is True
+    assert audit["non_prime_node_count"] == 0
+    assert audit["heuristic_edge_count"] == 0
+    assert audit["junk_nodes"] == []
+    assert audit["invalid_crt_edge_count"] == 0
+    assert all(k.get("num_ctx") == 6144 and k.get("num_predict") == 2560 for k in recorded_kwargs)
+
+    nav = build_navigator("topsis")
+    report = run_general_domain_benchmark(
+        hyper=hyper,
+        doc_texts=doc_texts,
+        items=items,
+        student_specs=[("OfflineSim", None)],
+        navigator=nav,
+        out_dir=tmp_path,
+        tau_bm25=10.0,
+        scale_tau_for_small_corpus=True,
+        checkpoint_every=6,
+        qa_fn=cli._make_offline_qa_fn(items),
+        resume=False,
+    )
+
+    by_method = {r["method"]: r for r in report["summary_rows"]}
+    assert set(by_method.keys()) == {
+        "Plaintext_BM25_Top3",
+        "SystemOne_ProvAnchored_Hybrid",
+        "HyperOnto_2Hop_Bridge_ProvHybrid",
+        "HyperOnto_2Hop_Bridge_EdgesOnly",
+    }
+
+    bridge = by_method["HyperOnto_2Hop_Bridge_ProvHybrid"]
+    single = by_method["SystemOne_ProvAnchored_Hybrid"]
+    bm25 = by_method["Plaintext_BM25_Top3"]
+
+    assert bridge["implicit_both_hit_pct"] == 100.0
+    assert bridge["implicit_both_hit_pct"] > single["implicit_both_hit_pct"]
+    assert bridge["oos_refusal_pct"] == 100.0
+    assert bm25["oos_refusal_pct"] == 0.0
+    assert bridge["all_sw_f1_pct"] > bm25["all_sw_f1_pct"]
+    assert bridge["trace_verified_pct"] == 100.0
+
+    # Verify resumable checkpoint files exist and are non-empty
+    assert (tmp_path / "detailed_general_domain_v063.csv").exists()
+    assert (tmp_path / "summary_general_domain_v063.csv").exists()
+    assert (tmp_path / "swf1_weights_general_v063.json").exists()
+    assert (tmp_path / "hyperonto_audit_general_v063.json").exists()
+
+    # Re-running with resume=True skips already-completed rows cleanly
+    resumed = run_general_domain_benchmark(
+        hyper=hyper,
+        doc_texts=doc_texts,
+        items=items,
+        student_specs=[("OfflineSim", None)],
+        navigator=nav,
+        out_dir=tmp_path,
+        tau_bm25=10.0,
+        scale_tau_for_small_corpus=True,
+        qa_fn=lambda q, e, m: (_ for _ in ()).throw(AssertionError("Resume should not recompute completed rows")),
+        resume=True,
+    )
+    assert len(resumed["detailed_rows"]) == len(report["detailed_rows"])
+
+
+def test_cli_offline_dry_run_and_colab_notebook_syntax(tmp_path: Path):
+    cli_path = REPO_ROOT / "examples" / "run_general_domain_multihop_benchmark.py"
+    proc = subprocess.run(
+        [sys.executable, str(cli_path), "--offline-dry-run", "--out-dir", str(tmp_path)],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc.returncode == 0, f"STDERR:\n{proc.stderr}\nSTDOUT:\n{proc.stdout}"
+    summary_csv = tmp_path / "summary_general_domain_v063.csv"
+    assert summary_csv.exists()
+    with open(summary_csv, "r", encoding="utf-8", newline="") as fh:
+        rows = list(csv.DictReader(fh))
+    assert len(rows) == 4
+    assert "HyperOnto_2Hop_Bridge_ProvHybrid" in proc.stdout
+
+    nb_path = REPO_ROOT / "notebooks" / "Auto_Hyperontology_v06_3_GeneralDomain_MultiHop.ipynb"
+    assert nb_path.exists()
+    nb = json.loads(nb_path.read_text(encoding="utf-8"))
+    assert nb["nbformat"] == 4
+    code_cells = [c for c in nb["cells"] if c.get("cell_type") == "code"]
+    assert len(code_cells) >= 7
+    for idx, cell in enumerate(code_cells):
+        src_lines = [
+            ln for ln in "".join(cell.get("source", [])).splitlines()
+            if not ln.lstrip().startswith("!")
+        ]
+        ast.parse("\n".join(src_lines), filename=f"{nb_path.name}#cell_{idx}")

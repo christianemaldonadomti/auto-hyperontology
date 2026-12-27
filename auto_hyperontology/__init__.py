@@ -69,6 +69,17 @@ from auto_hyperontology.navigator import (
     ProvenanceAnchoredHybridRetriever,
     HyperOnto2HopBridgeRetriever,
 )
+from auto_hyperontology.general_domain_benchmark import (
+    MultiHopQAItem,
+    PrecisionIDFSeedGrounder,
+    validate_rocm_model_tag,
+    classify_hop_visibility,
+    normalize_multihop_records,
+    compute_similarity_weights,
+    score_qa_prediction,
+    compile_general_domain_hyperontology,
+    run_general_domain_benchmark,
+)
 
 __version__ = "0.6.3"
 
@@ -132,4 +143,13 @@ __all__ = [
     "SystemOneNavigator",
     "ProvenanceAnchoredHybridRetriever",
     "HyperOnto2HopBridgeRetriever",
+    "MultiHopQAItem",
+    "PrecisionIDFSeedGrounder",
+    "validate_rocm_model_tag",
+    "classify_hop_visibility",
+    "normalize_multihop_records",
+    "compute_similarity_weights",
+    "score_qa_prediction",
+    "compile_general_domain_hyperontology",
+    "run_general_domain_benchmark",
 ]
