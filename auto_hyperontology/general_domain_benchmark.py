@@ -5,11 +5,18 @@ Crash-safe, resumable evaluation suite for Paper 2 Section 5 (General-Domain
 Multi-Hop Generalization) supporting HotpotQA (`distractor` validation split)
 and 2WikiMultiHopQA, plus synthetic out-of-scope refusal probes.
 
-Compares four retrieval & navigation configurations:
+Compares seven retrieval & navigation configurations:
   1. `Plaintext_BM25_Top3`             — un-gated top-3 Okapi BM25 baseline
-  2. `SystemOne_ProvAnchored_Hybrid`   — Precision-IDF + Navigator + BM25/graph fusion
-  3. `HyperOnto_2Hop_Bridge_ProvHybrid`— OOS-gated 2-hop bridge retriever (full provenance + bridge edges)
-  4. `HyperOnto_2Hop_Bridge_EdgesOnly` — OOS-gated 2-hop bridge retriever (compact hyperedges only)
+  2. `Plaintext_Dense_Top3`            — un-gated top-3 dense embedding cosine baseline
+  3. `Hybrid_BM25_Dense_RRF_Top3`      — un-gated BM25 + Dense Reciprocal Rank Fusion (Top-3)
+  4. `BinaryKG_k2_Clique_2Hop`         — OOS-gated k=2 binary clique-projection KG baseline (max_edges=6)
+  5. `SystemOne_ProvAnchored_Hybrid`   — Precision-IDF + Navigator + BM25/graph fusion
+  6. `HyperOnto_2Hop_Bridge_ProvHybrid`— OOS-gated 2-hop bridge retriever (full provenance + bridge edges)
+  7. `HyperOnto_2Hop_Bridge_EdgesOnly` — OOS-gated 2-hop bridge retriever (compact hyperedges only)
+
+Reports Both-Supporting-Doc Hit Rate (Explicit vs. Implicit Hop-2), Prompt Token
+Footprint, Exact Match, Token F1, Similarity-Weighted F1 (`SW-F1`) with paired
+bootstrap 95% CIs, exact binomial McNemar p-values, and OOS Refusal Rate.
 
 Hardware guardrails: enforces verified ROCm-compatible Ollama model tags for
 Linux + AMD Instinct MI210 (`https://api.intuytia.com`), always streaming with
@@ -35,12 +42,15 @@ from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Sequence, Set, Tuple, Union
 
+import requests
+
 from auto_hyperontology.core import HyperEdge, HyperNode, Hyperontology
 from auto_hyperontology.extractor import (
     AutoHyperontologyExtractor,
     OllamaClient,
     StrictExtractionError,
     estimate_bpe_tokens,
+    resolve_edge_doc_ids,
     run_deterministic_hyperontology_checker,
 )
 from auto_hyperontology.mtt_layers import fast_soft_cosine_similarity, sngram_feature_vector
@@ -62,6 +72,7 @@ from auto_hyperontology.topology import TopologicalIndexer
 
 DEFAULT_COMPILER_MODEL = "qwen4:latest"
 DEFAULT_DECISION_MODEL = "nimble-v3:9b-q4_K_M"
+DEFAULT_EMBED_MODEL = "nomic-embed-text"
 DEFAULT_STUDENT_MODELS: List[Tuple[str, str]] = [
     ("4B", "qwen3:4b-instruct-2507-q4_K_M"),
     ("8B", "qwen3:8b"),
@@ -343,7 +354,7 @@ def classify_hop_visibility(
 def normalize_multihop_records(
     raw_records: Sequence[Dict[str, Any]],
     dataset_name: str = "hotpotqa",
-    max_questions: int = 60,
+    max_questions: int = 50,
     max_distractors_per_q: int = 2,
     seed: int = 42,
 ) -> Tuple[Dict[str, str], List[MultiHopQAItem]]:
@@ -472,7 +483,7 @@ def build_oos_items(
 def load_hf_multihop_dataset(
     dataset_name: str = "hotpotqa",
     split: str = "validation",
-    n_questions: int = 60,
+    n_questions: int = 50,
     n_oos: int = 20,
     max_distractors_per_q: int = 2,
     seed: int = 42,
@@ -936,11 +947,563 @@ def effective_tau_bm25(
 
 
 # =============================================================================
-# 4-WAY RETRIEVAL / NAVIGATION COMPARATOR & BENCHMARK RUNNER
+# DENSE EMBEDDING & HYBRID BM25+DENSE RRF INDEX
+# =============================================================================
+
+def _l2_normalize(vec: Sequence[float]) -> List[float]:
+    norm = math.sqrt(sum(float(x) * float(x) for x in vec))
+    if norm <= 1e-12:
+        return [0.0 for _ in vec]
+    return [float(x) / norm for x in vec]
+
+
+def offline_sngram_dense_embed_fn(
+    texts: Sequence[str],
+    dim: int = 256,
+) -> List[List[float]]:
+    """
+    Zero-dependency deterministic feature-hashed dense projection over
+    sn-gram features and character 4-grams (L2-normalized).
+    """
+    out: List[List[float]] = []
+    d = max(16, int(dim))
+    for txt in texts:
+        vec = [0.0] * d
+        s_clean = (txt or "").strip().lower()
+        feats = sngram_feature_vector(s_clean)
+        for tok, wt in feats.items():
+            h = hashlib.blake2b(tok.encode("utf-8"), digest_size=8).digest()
+            val = int.from_bytes(h, "little")
+            idx = val % d
+            sign = 1.0 if ((val >> 63) & 1) == 0 else -1.0
+            vec[idx] += sign * float(wt)
+        # Add character 4-grams for subword robustness
+        compact = re.sub(r"\s+", " ", s_clean)
+        if len(compact) >= 4:
+            for i in range(len(compact) - 3):
+                cg = compact[i : i + 4]
+                h = hashlib.blake2b(f"c4:{cg}".encode("utf-8"), digest_size=8).digest()
+                val = int.from_bytes(h, "little")
+                idx = val % d
+                sign = 1.0 if ((val >> 63) & 1) == 0 else -1.0
+                vec[idx] += sign * 0.35
+        out.append(_l2_normalize(vec))
+    return out
+
+
+class DenseEmbeddingIndex:
+    """
+    Dense cosine retrieval + Reciprocal Rank Fusion (BM25 + Dense RRF) index.
+    Supports live Ollama embeddings (`/api/embed` with `/api/embeddings` fallback),
+    optional local `sentence_transformers`, or deterministic offline hashed embeddings.
+    """
+
+    def __init__(
+        self,
+        doc_texts: Dict[str, str],
+        base_url: str = "http://localhost:11434",
+        embed_model: str = DEFAULT_EMBED_MODEL,
+        cache_path: Optional[Union[Path, str]] = None,
+        embed_fn: Optional[Callable[[Sequence[str]], List[List[float]]]] = None,
+        backend: str = "auto",
+    ):
+        self.doc_texts: Dict[str, str] = {str(k): str(v) for k, v in (doc_texts or {}).items()}
+        self.doc_ids: List[str] = list(self.doc_texts.keys())
+        self.base_url = (base_url or "http://localhost:11434").rstrip("/")
+        self.embed_model = (embed_model or "").strip()
+        if self.embed_model:
+            validate_rocm_model_tag(self.embed_model)
+        self.cache_path = Path(cache_path) if cache_path else None
+        self.backend = (backend or "auto").strip().lower()
+        self.active_backend = "offline_hash"
+        self._embed_impl: Callable[[Sequence[str]], List[List[float]]] = offline_sngram_dense_embed_fn
+        self._st_model: Any = None
+
+        self._configure_backend(embed_fn)
+        self.doc_vectors: Dict[str, List[float]] = self._load_or_build_doc_vectors()
+
+    def _ollama_embed(self, texts: Sequence[str]) -> List[List[float]]:
+        vectors: List[List[float]] = []
+        batch_size = 32
+        headers = {
+            "Content-Type": "application/json",
+            "ngrok-skip-browser-warning": "true",
+            "User-Agent": "AutoHyperontology/0.6.3",
+        }
+        items = list(texts)
+        for i in range(0, len(items), batch_size):
+            batch = items[i : i + batch_size]
+            r = requests.post(
+                f"{self.base_url}/api/embed",
+                headers=headers,
+                json={"model": self.embed_model, "input": batch},
+                timeout=(15, 60),
+            )
+            if r.status_code == 404:
+                for t in batch:
+                    r2 = requests.post(
+                        f"{self.base_url}/api/embeddings",
+                        headers=headers,
+                        json={"model": self.embed_model, "prompt": t},
+                        timeout=(15, 60),
+                    )
+                    r2.raise_for_status()
+                    vectors.append(_l2_normalize(r2.json().get("embedding", [])))
+            else:
+                r.raise_for_status()
+                embs = r.json().get("embeddings", [])
+                if len(embs) != len(batch):
+                    raise RuntimeError(
+                        f"Ollama /api/embed returned {len(embs)} embeddings for batch of {len(batch)}."
+                    )
+                for e in embs:
+                    vectors.append(_l2_normalize(e))
+        return vectors
+
+    def _configure_backend(
+        self,
+        embed_fn: Optional[Callable[[Sequence[str]], List[List[float]]]],
+    ) -> None:
+        if embed_fn is not None:
+            self.active_backend = "custom"
+            self._embed_impl = lambda ts: [_l2_normalize(v) for v in embed_fn(ts)]
+            return
+        if self.backend == "offline":
+            self.active_backend = "offline_hash"
+            self._embed_impl = offline_sngram_dense_embed_fn
+            return
+        if self.backend in ("auto", "ollama"):
+            try:
+                probe = self._ollama_embed(["probe"])
+                if probe and probe[0]:
+                    self.active_backend = "ollama"
+                    self._embed_impl = self._ollama_embed
+                    return
+            except Exception:
+                if self.backend == "ollama":
+                    raise
+        if self.backend == "auto":
+            try:
+                from sentence_transformers import SentenceTransformer  # type: ignore[import-not-found]
+
+                self._st_model = SentenceTransformer("BAAI/bge-small-en-v1.5")
+                self.active_backend = "sentence_transformers"
+                self._embed_impl = lambda ts: [
+                    _l2_normalize(v.tolist() if hasattr(v, "tolist") else v)
+                    for v in self._st_model.encode(list(ts), normalize_embeddings=True)
+                ]
+                return
+            except Exception:
+                pass
+        self.active_backend = "offline_hash"
+        self._embed_impl = offline_sngram_dense_embed_fn
+
+    def _load_or_build_doc_vectors(self) -> Dict[str, List[float]]:
+        if not self.doc_ids:
+            return {}
+        if self.cache_path is not None:
+            cached = load_json_safe(self.cache_path, default=None)
+            if (
+                isinstance(cached, dict)
+                and cached.get("active_backend") == self.active_backend
+                and cached.get("embed_model", "") == (self.embed_model if self.active_backend == "ollama" else "")
+                and isinstance(cached.get("vectors"), dict)
+                and set(cached["vectors"].keys()) == set(self.doc_ids)
+            ):
+                return {did: _l2_normalize(cached["vectors"][did]) for did in self.doc_ids}
+
+        raw_texts = [self.doc_texts[did] for did in self.doc_ids]
+        vecs = self._embed_impl(raw_texts)
+        mapping = {did: _l2_normalize(v) for did, v in zip(self.doc_ids, vecs)}
+        if self.cache_path is not None:
+            atomic_write_json(
+                self.cache_path,
+                {
+                    "active_backend": self.active_backend,
+                    "embed_model": self.embed_model if self.active_backend == "ollama" else "",
+                    "vectors": mapping,
+                },
+            )
+        return mapping
+
+    def rank(self, query: str, top_k: int = 10) -> List[Tuple[str, float]]:
+        if not self.doc_ids:
+            return []
+        q_vec = _l2_normalize(self._embed_impl([query or ""])[0])
+        scored: List[Tuple[str, float]] = []
+        for did in self.doc_ids:
+            d_vec = self.doc_vectors[did]
+            dot = sum(a * b for a, b in zip(q_vec, d_vec))
+            scored.append((did, float(dot)))
+        scored.sort(key=lambda item: (-item[1], item[0]))
+        return scored[: max(1, int(top_k))]
+
+    def rrf_rank(
+        self,
+        query: str,
+        bm25_ranked: Sequence[Tuple[str, float]],
+        top_k: int = 10,
+        rrf_k: int = 60,
+    ) -> List[Tuple[str, float]]:
+        """Fuse BM25 and Dense rankings using standard Reciprocal Rank Fusion (k=60)."""
+        if not self.doc_ids:
+            return []
+        k_val = max(1, int(rrf_k))
+        dense_top = self.rank(query, top_k=min(50, len(self.doc_ids)))
+        scores: Dict[str, float] = {}
+        for rank_idx, (did, _) in enumerate(list(bm25_ranked)[:50], start=1):
+            scores[did] = scores.get(did, 0.0) + (1.0 / float(k_val + rank_idx))
+        for rank_idx, (did, _) in enumerate(dense_top, start=1):
+            scores[did] = scores.get(did, 0.0) + (1.0 / float(k_val + rank_idx))
+        ranked = sorted(scores.items(), key=lambda item: (-item[1], item[0]))
+        return ranked[: max(1, int(top_k))]
+
+
+# =============================================================================
+# k = 2 BINARY KNOWLEDGE GRAPH CLIQUE-PROJECTION BASELINE
+# =============================================================================
+
+def project_hyperontology_to_binary_kg(hyper: Hyperontology) -> Hyperontology:
+    """
+    Project an n-ary Hyperontology into a strictly dyadic (k=2) Binary Knowledge Graph
+    by expanding every hyperedge into all unordered pairwise clique edges.
+    Re-indexes with true-prime labels and lossless CRT congruence keys.
+    """
+    bin_hyper = Hyperontology(name=f"{hyper.name}_BinaryCliqueK2")
+    for node in hyper.nodes.values():
+        bin_hyper.add_node(
+            HyperNode(
+                id=node.id,
+                name=node.name,
+                domains=list(node.domains),
+                categories=list(node.categories),
+                labels=list(node.labels),
+                attributes=dict(node.attributes),
+                aliases=list(node.aliases),
+                provenance=list(node.provenance),
+                raptor_layer=node.raptor_layer,
+            )
+        )
+
+    for edge in hyper.edges.values():
+        uniq_nodes = list(dict.fromkeys(edge.nodes))
+        for i in range(len(uniq_nodes)):
+            for j in range(i + 1, len(uniq_nodes)):
+                bin_hyper.add_edge(
+                    HyperEdge(
+                        id=f"{edge.id}__k2_{i}_{j}",
+                        nodes=[uniq_nodes[i], uniq_nodes[j]],
+                        relation_type=edge.relation_type,
+                        relation=edge.relation,
+                        domain_scope=list(edge.domain_scope),
+                        confidence=edge.confidence,
+                        raptor_layer=edge.raptor_layer,
+                        attributes=dict(edge.attributes),
+                        provenance=dict(edge.provenance or {}),
+                        lf_operator=edge.lf_operator,
+                        tier=edge.tier,
+                        sngrams=list(edge.sngrams),
+                        notes=edge.notes,
+                    )
+                )
+
+    TopologicalIndexer(bin_hyper)
+    return bin_hyper
+
+
+def _retrieve_binary_kg_k2_2hop(
+    question: str,
+    doc_texts: Dict[str, str],
+    bin_hyper: Hyperontology,
+    bin_indexer: TopologicalIndexer,
+    seed_grounder: PrecisionIDFSeedGrounder,
+    bm25_top1: Optional[str],
+    max_edges: int = 6,
+) -> Tuple[List[str], str]:
+    """
+    2-hop traversal over a k=2 binary clique-projected KG capped at `max_edges`.
+    Aggregates reciprocal-rank document votes strictly from the selected binary edges.
+    """
+    known_docs = set(doc_texts.keys())
+    seeds = list(seed_grounder.extract_seeds(question))
+    cand_ids: Set[str] = set()
+    hop1_neighbors: Set[str] = set()
+
+    for nid in seeds:
+        for e in bin_hyper.get_incident_edges(nid):
+            cand_ids.add(e.id)
+            for nb in e.nodes:
+                if nb != nid:
+                    hop1_neighbors.add(nb)
+
+    for nb in sorted(hop1_neighbors):
+        nb_node = bin_hyper.get_node(nb)
+        if nb_node is not None and nb_node.connectivity_degree <= 15:
+            for e in bin_hyper.get_incident_edges(nb):
+                cand_ids.add(e.id)
+
+    candidates = [bin_hyper.get_edge(eid) for eid in sorted(cand_ids)]
+    valid_cands = [e for e in candidates if e is not None]
+    ranked = bin_indexer.schedule_normalized_retrieval(
+        candidate_edges=valid_cands,
+        seed_nodes=seeds,
+        query_text=question,
+        lam=0.55,
+        use_soft_cosine=True,
+    )
+    selected_bin_edges = [e for e, _ in ranked[: max(1, int(max_edges))]]
+
+    doc_votes: Dict[str, float] = {}
+    for rank_idx, edge in enumerate(selected_bin_edges):
+        for did in resolve_edge_doc_ids(edge, known_docs):
+            doc_votes[did] = doc_votes.get(did, 0.0) + (1.0 / float(rank_idx + 1))
+
+    if doc_votes:
+        top_docs = [
+            did for did, _ in sorted(doc_votes.items(), key=lambda kv: (-kv[1], kv[0]))[:2]
+        ]
+    elif bm25_top1:
+        top_docs = [bm25_top1]
+    else:
+        top_docs = []
+
+    parts = [f"[Document {did}]\n{doc_texts.get(did, '')}".strip() for did in top_docs]
+    if selected_bin_edges:
+        edge_lines = [
+            f"- [{e.id}] ({e.relation_type}: {e.relation}) connects {e.nodes}: {e.notes}"
+            for e in selected_bin_edges
+        ]
+        parts.append("[Binary k=2 Clique Edges]\n" + "\n".join(edge_lines))
+    return top_docs, "\n\n".join(p for p in parts if p)
+
+
+# =============================================================================
+# PAIRED BOOTSTRAP 95% CIs & EXACT BINOMIAL McNEMAR SIGNIFICANCE TESTS
+# =============================================================================
+
+def _percentile(sorted_vals: Sequence[float], q: float) -> float:
+    if not sorted_vals:
+        return 0.0
+    pos = max(0.0, min(1.0, float(q))) * (len(sorted_vals) - 1)
+    lo = int(math.floor(pos))
+    hi = min(len(sorted_vals) - 1, lo + 1)
+    frac = pos - lo
+    return sorted_vals[lo] * (1.0 - frac) + sorted_vals[hi] * frac
+
+
+def paired_bootstrap_ci(
+    scores_a: Sequence[float],
+    scores_b: Optional[Sequence[float]] = None,
+    weights: Optional[Sequence[float]] = None,
+    n_resamples: int = 2000,
+    alpha: float = 0.05,
+    seed: int = 42,
+) -> Dict[str, float]:
+    """
+    Deterministic paired bootstrap 95% CI and two-sided p-value (scores in [0, 1],
+    outputs reported in percentage points [0, 100]).
+    """
+    n = len(scores_a)
+    if n == 0:
+        if scores_b is None:
+            return {"mean": 0.0, "ci_low": 0.0, "ci_high": 0.0}
+        return {
+            "mean_a_pct": 0.0,
+            "mean_b_pct": 0.0,
+            "delta_pct": 0.0,
+            "ci_low_pct": 0.0,
+            "ci_high_pct": 0.0,
+            "p_value": 1.0,
+        }
+
+    ws = [float(w) for w in weights] if weights is not None else [1.0] * n
+    a_vals = [float(x) for x in scores_a]
+    rng = random.Random(seed)
+    iters = max(100, int(n_resamples))
+
+    if scores_b is None:
+        pt = _weighted_mean(a_vals, ws)
+        boots: List[float] = []
+        for _ in range(iters):
+            num = 0.0
+            den = 0.0
+            for _ in range(n):
+                idx = rng.randrange(n)
+                w = ws[idx]
+                num += a_vals[idx] * w
+                den += w
+            boots.append((num / den) if den > 0.0 else 0.0)
+        boots.sort()
+        return {
+            "mean": round(100.0 * pt, 2),
+            "ci_low": round(100.0 * _percentile(boots, alpha / 2.0), 2),
+            "ci_high": round(100.0 * _percentile(boots, 1.0 - alpha / 2.0), 2),
+        }
+
+    b_vals = [float(x) for x in scores_b]
+    mean_a = _weighted_mean(a_vals, ws)
+    mean_b = _weighted_mean(b_vals, ws)
+    delta = mean_a - mean_b
+
+    if all(abs(a - b) <= 1e-12 for a, b in zip(a_vals, b_vals)):
+        return {
+            "mean_a_pct": round(100.0 * mean_a, 2),
+            "mean_b_pct": round(100.0 * mean_b, 2),
+            "delta_pct": 0.0,
+            "ci_low_pct": 0.0,
+            "ci_high_pct": 0.0,
+            "p_value": 1.0,
+        }
+
+    deltas: List[float] = []
+    le_zero = 0
+    ge_zero = 0
+    for _ in range(iters):
+        num_d = 0.0
+        den = 0.0
+        for _ in range(n):
+            idx = rng.randrange(n)
+            w = ws[idx]
+            num_d += (a_vals[idx] - b_vals[idx]) * w
+            den += w
+        d_boot = (num_d / den) if den > 0.0 else 0.0
+        deltas.append(d_boot)
+        if d_boot <= 0.0:
+            le_zero += 1
+        if d_boot >= 0.0:
+            ge_zero += 1
+
+    deltas.sort()
+    neg_frac = le_zero / float(iters)
+    pos_frac = ge_zero / float(iters)
+    p_val = min(1.0, max(1.0 / float(iters), 2.0 * min(neg_frac, pos_frac)))
+    return {
+        "mean_a_pct": round(100.0 * mean_a, 2),
+        "mean_b_pct": round(100.0 * mean_b, 2),
+        "delta_pct": round(100.0 * delta, 2),
+        "ci_low_pct": round(100.0 * _percentile(deltas, alpha / 2.0), 2),
+        "ci_high_pct": round(100.0 * _percentile(deltas, 1.0 - alpha / 2.0), 2),
+        "p_value": round(p_val, 6),
+    }
+
+
+def mcnemar_exact_test(hits_a: Sequence[int], hits_b: Sequence[int]) -> Dict[str, Any]:
+    """Exact two-sided binomial McNemar test over paired binary hit indicators."""
+    a_only = 0
+    b_only = 0
+    for a, b in zip(hits_a, hits_b):
+        ia, ib = int(a), int(b)
+        if ia == 1 and ib == 0:
+            a_only += 1
+        elif ia == 0 and ib == 1:
+            b_only += 1
+    n_disc = a_only + b_only
+    if n_disc == 0:
+        p_val = 1.0
+    else:
+        tail_k = min(a_only, b_only)
+        p_tail = sum(math.comb(n_disc, k) * (0.5 ** n_disc) for k in range(0, tail_k + 1))
+        p_val = min(1.0, 2.0 * p_tail)
+    return {
+        "a_only": a_only,
+        "b_only": b_only,
+        "discordant": n_disc,
+        "p_value": round(p_val, 6),
+    }
+
+
+def compute_statistical_comparisons(
+    detailed_rows: Sequence[Dict[str, Any]],
+    items: Sequence[MultiHopQAItem],
+    reference_method: str = "HyperOnto_2Hop_Bridge_ProvHybrid",
+    n_resamples: int = 2000,
+    seed: int = 42,
+    width_factor: float = 0.2,
+) -> List[Dict[str, Any]]:
+    """
+    Pairwise statistical comparison of `reference_method` vs. every other method
+    within each `student_tier` (paired bootstrap 95% CIs on SW-F1 + exact McNemar
+    test on Both-Supporting-Doc Hit Rate).
+    """
+    sw_info = compute_similarity_weights([it.question for it in items], width_factor=width_factor)
+    w_map = {it.query_id: float(sw_info["weights"][i]) for i, it in enumerate(items)}
+
+    by_tier_method: Dict[str, Dict[str, Dict[str, Dict[str, Any]]]] = {}
+    for row in detailed_rows:
+        tier = str(row["student_tier"])
+        method = str(row["method"])
+        qid = str(row["query_id"])
+        by_tier_method.setdefault(tier, {}).setdefault(method, {})[qid] = row
+
+    stat_rows: List[Dict[str, Any]] = []
+    for tier in sorted(by_tier_method.keys()):
+        m_map = by_tier_method[tier]
+        if reference_method not in m_map:
+            continue
+        ref_rows = m_map[reference_method]
+        other_methods = [m for m in METHODS_ORDER if m in m_map and m != reference_method]
+        for extra_m in sorted(m_map.keys()):
+            if extra_m != reference_method and extra_m not in other_methods:
+                other_methods.append(extra_m)
+
+        for baseline in other_methods:
+            base_rows = m_map[baseline]
+            common_qids = sorted(set(ref_rows.keys()) & set(base_rows.keys()))
+            if not common_qids:
+                continue
+
+            all_a = [float(ref_rows[q]["f1"]) for q in common_qids]
+            all_b = [float(base_rows[q]["f1"]) for q in common_qids]
+            all_w = [w_map.get(q, 1.0) for q in common_qids]
+            boot_all = paired_bootstrap_ci(all_a, all_b, weights=all_w, n_resamples=n_resamples, seed=seed)
+
+            in_qids = [q for q in common_qids if ref_rows[q]["scope"] == "IN_SCOPE"]
+            in_a = [float(ref_rows[q]["f1"]) for q in in_qids]
+            in_b = [float(base_rows[q]["f1"]) for q in in_qids]
+            in_w = [w_map.get(q, 1.0) for q in in_qids]
+            boot_in = paired_bootstrap_ci(in_a, in_b, weights=in_w, n_resamples=n_resamples, seed=seed + 1)
+
+            hit_a = [int(float(ref_rows[q]["both_hit"])) for q in in_qids]
+            hit_b = [int(float(base_rows[q]["both_hit"])) for q in in_qids]
+            mc = mcnemar_exact_test(hit_a, hit_b)
+            delta_hit = (
+                round(100.0 * (sum(hit_a) - sum(hit_b)) / float(len(in_qids)), 2)
+                if in_qids else 0.0
+            )
+
+            stat_rows.append(
+                {
+                    "student_tier": tier,
+                    "reference_method": reference_method,
+                    "baseline_method": baseline,
+                    "n_all": len(common_qids),
+                    "n_in_scope": len(in_qids),
+                    "delta_all_sw_f1_pct": boot_all["delta_pct"],
+                    "all_sw_f1_ci_low_pct": boot_all["ci_low_pct"],
+                    "all_sw_f1_ci_high_pct": boot_all["ci_high_pct"],
+                    "all_sw_f1_p_value": boot_all["p_value"],
+                    "delta_in_sw_f1_pct": boot_in["delta_pct"],
+                    "in_sw_f1_ci_low_pct": boot_in["ci_low_pct"],
+                    "in_sw_f1_ci_high_pct": boot_in["ci_high_pct"],
+                    "in_sw_f1_p_value": boot_in["p_value"],
+                    "delta_both_hit_pct": delta_hit,
+                    "ref_only_hits": mc["a_only"],
+                    "base_only_hits": mc["b_only"],
+                    "both_hit_mcnemar_p": mc["p_value"],
+                }
+            )
+    return stat_rows
+
+
+# =============================================================================
+# 7-WAY RETRIEVAL / NAVIGATION COMPARATOR & BENCHMARK RUNNER
 # =============================================================================
 
 METHODS_ORDER: Tuple[str, ...] = (
     "Plaintext_BM25_Top3",
+    "Plaintext_Dense_Top3",
+    "Hybrid_BM25_Dense_RRF_Top3",
+    "BinaryKG_k2_Clique_2Hop",
     "SystemOne_ProvAnchored_Hybrid",
     "HyperOnto_2Hop_Bridge_ProvHybrid",
     "HyperOnto_2Hop_Bridge_EdgesOnly",
@@ -993,6 +1556,8 @@ def retrieve_for_method(
     indexer: TopologicalIndexer,
     eff_tau: float,
     nav_cache: Optional[Dict[str, Tuple[List[Any], bool, bool, float]]] = None,
+    dense_index: Optional[DenseEmbeddingIndex] = None,
+    binary_kg_bundle: Optional[Tuple[Hyperontology, TopologicalIndexer]] = None,
 ) -> Dict[str, Any]:
     """Run one retrieval/navigation comparator and return evidence + provenance IDs."""
     if method == "Plaintext_BM25_Top3":
@@ -1007,7 +1572,35 @@ def retrieve_for_method(
             "trace_verified": True,
         }
 
-    # Shared navigation + certainty gating for the 3 Hyperontology-grounded methods
+    if method == "Plaintext_Dense_Top3":
+        active_dense = dense_index or DenseEmbeddingIndex(doc_texts, backend="offline")
+        bm25_top1_list = prov_hybrid.bm25_rank(question, top_k=1)
+        top3 = active_dense.rank(question, top_k=3)
+        r_ids = [did for did, _ in top3]
+        ev = "\n\n".join(f"[Document {did}]\n{doc_texts.get(did, '')}".strip() for did in r_ids)
+        return {
+            "refused": False,
+            "retrieved_doc_ids": r_ids,
+            "evidence": ev,
+            "top1_bm25": float(bm25_top1_list[0][1]) if bm25_top1_list else 0.0,
+            "trace_verified": True,
+        }
+
+    if method == "Hybrid_BM25_Dense_RRF_Top3":
+        active_dense = dense_index or DenseEmbeddingIndex(doc_texts, backend="offline")
+        bm25_50 = prov_hybrid.bm25_rank(question, top_k=min(50, max(1, len(doc_texts))))
+        top3 = active_dense.rrf_rank(question, bm25_ranked=bm25_50, top_k=3, rrf_k=60)
+        r_ids = [did for did, _ in top3]
+        ev = "\n\n".join(f"[Document {did}]\n{doc_texts.get(did, '')}".strip() for did in r_ids)
+        return {
+            "refused": False,
+            "retrieved_doc_ids": r_ids,
+            "evidence": ev,
+            "top1_bm25": float(bm25_50[0][1]) if bm25_50 else 0.0,
+            "trace_verified": True,
+        }
+
+    # Shared navigation + certainty gating for all KG / Hyperontology-grounded methods
     if nav_cache is not None and question in nav_cache:
         nav_edges, nav_refused, trace_verified, top1_bm25 = nav_cache[question]
     else:
@@ -1045,13 +1638,38 @@ def retrieve_for_method(
             "trace_verified": trace_verified,
         }
 
-    # Dual certainty gate shared by 2-hop bridge methods
+    # Dual certainty gate shared by Binary-KG k=2 and HyperOnto 2-hop bridge methods
     gated_refused = bool(nav_refused) or (eff_tau > 0.0 and top1_bm25 < eff_tau)
     if gated_refused:
         return {
             "refused": True,
             "retrieved_doc_ids": [],
             "evidence": "",
+            "top1_bm25": top1_bm25,
+            "trace_verified": trace_verified,
+        }
+
+    if method == "BinaryKG_k2_Clique_2Hop":
+        if binary_kg_bundle is not None:
+            bin_hyper, bin_indexer = binary_kg_bundle
+        else:
+            bin_hyper = project_hyperontology_to_binary_kg(hyper)
+            bin_indexer = TopologicalIndexer(bin_hyper)
+        bm25_top = prov_hybrid.bm25_rank(question, top_k=1)
+        bm25_top1 = bm25_top[0][0] if bm25_top else None
+        r_ids, ev_bin = _retrieve_binary_kg_k2_2hop(
+            question=question,
+            doc_texts=doc_texts,
+            bin_hyper=bin_hyper,
+            bin_indexer=bin_indexer,
+            seed_grounder=seed_grounder,
+            bm25_top1=bm25_top1,
+            max_edges=6,
+        )
+        return {
+            "refused": False,
+            "retrieved_doc_ids": r_ids,
+            "evidence": ev_bin,
             "top1_bm25": top1_bm25,
             "trace_verified": trace_verified,
         }
@@ -1115,8 +1733,10 @@ def aggregate_benchmark_summary(
     detailed_rows: Sequence[Dict[str, Any]],
     items: Sequence[MultiHopQAItem],
     width_factor: float = 0.2,
+    n_bootstrap: int = 2000,
+    seed: int = 42,
 ) -> Tuple[List[Dict[str, Any]], Dict[str, Any]]:
-    """Aggregate per-query rows into summary metrics including SW-F1."""
+    """Aggregate per-query rows into summary metrics including SW-F1 and 95% bootstrap CIs."""
     sw_info = compute_similarity_weights([it.question for it in items], width_factor=width_factor)
     w_map = {it.query_id: float(sw_info["weights"][i]) for i, it in enumerate(items)}
 
@@ -1142,6 +1762,19 @@ def aggregate_benchmark_summary(
             ws = [w_map.get(str(r["query_id"]), 1.0) for r in sub]
             return round(100.0 * _weighted_mean(vals, ws), 1)
 
+        in_ci = paired_bootstrap_ci(
+            [float(r["f1"]) for r in in_grp],
+            weights=[w_map.get(str(r["query_id"]), 1.0) for r in in_grp],
+            n_resamples=n_bootstrap,
+            seed=seed,
+        )
+        all_ci = paired_bootstrap_ci(
+            [float(r["f1"]) for r in grp],
+            weights=[w_map.get(str(r["query_id"]), 1.0) for r in grp],
+            n_resamples=n_bootstrap,
+            seed=seed + 7,
+        )
+
         mean_tok = (sum(float(r["prompt_tokens"]) for r in grp) / float(len(grp))) if grp else 0.0
         in_mean_tok = (sum(float(r["prompt_tokens"]) for r in in_grp) / float(len(in_grp))) if in_grp else 0.0
 
@@ -1157,9 +1790,13 @@ def aggregate_benchmark_summary(
                 "in_scope_em_pct": _mean(in_grp, "em"),
                 "in_scope_f1_pct": _mean(in_grp, "f1"),
                 "in_scope_sw_f1_pct": _w_mean(in_grp, "f1"),
+                "in_sw_f1_ci_low_pct": round(in_ci["ci_low"], 1),
+                "in_sw_f1_ci_high_pct": round(in_ci["ci_high"], 1),
                 "explicit_sw_f1_pct": _w_mean(exp_grp, "f1"),
                 "implicit_sw_f1_pct": _w_mean(imp_grp, "f1"),
                 "all_sw_f1_pct": _w_mean(grp, "f1"),
+                "all_sw_f1_ci_low_pct": round(all_ci["ci_low"], 1),
+                "all_sw_f1_ci_high_pct": round(all_ci["ci_high"], 1),
                 "oos_refusal_pct": _mean(oos_grp, "oos_refused"),
                 "false_refusal_pct": _mean(in_grp, "false_refused"),
                 "mean_prompt_tokens": round(mean_tok, 1),
@@ -1176,10 +1813,10 @@ def aggregate_benchmark_summary(
 
 
 def format_markdown_summary_table(summary_rows: Sequence[Dict[str, Any]]) -> str:
-    """Format summary rows as a clean Markdown comparison table."""
+    """Format summary rows as a clean Markdown comparison table with 95% CIs."""
     header = (
         "| Tier | Method | Both-Hit % | Exp / Imp Hit % | EM % | F1 % | SW-F1 (In) % | "
-        "Exp / Imp SW-F1 % | All SW-F1 % | OOS Ref % | False Ref % | Mean Tok |"
+        "Exp / Imp SW-F1 % | All SW-F1 % (95% CI) | OOS Ref % | False Ref % | Mean Tok |"
     )
     sep = (
         "| :--- | :--- | :---: | :---: | :---: | :---: | :---: | "
@@ -1187,13 +1824,37 @@ def format_markdown_summary_table(summary_rows: Sequence[Dict[str, Any]]) -> str
     )
     lines = [header, sep]
     for r in summary_rows:
+        ci_str = (
+            f"{r['all_sw_f1_pct']:.1f} [{r.get('all_sw_f1_ci_low_pct', r['all_sw_f1_pct']):.1f}, "
+            f"{r.get('all_sw_f1_ci_high_pct', r['all_sw_f1_pct']):.1f}]"
+        )
         lines.append(
             f"| {r['student_tier']} | `{r['method']}` | {r['both_doc_hit_pct']:.1f} | "
             f"{r['explicit_both_hit_pct']:.1f} / {r['implicit_both_hit_pct']:.1f} | "
             f"{r['in_scope_em_pct']:.1f} | {r['in_scope_f1_pct']:.1f} | {r['in_scope_sw_f1_pct']:.1f} | "
             f"{r['explicit_sw_f1_pct']:.1f} / {r['implicit_sw_f1_pct']:.1f} | "
-            f"{r['all_sw_f1_pct']:.1f} | {r['oos_refusal_pct']:.1f} | "
+            f"{ci_str} | {r['oos_refusal_pct']:.1f} | "
             f"{r['false_refusal_pct']:.1f} | {r['mean_prompt_tokens']:.1f} |"
+        )
+    return "\n".join(lines)
+
+
+def format_markdown_significance_table(stat_rows: Sequence[Dict[str, Any]]) -> str:
+    """Format paired bootstrap CI and exact McNemar test comparisons as Markdown."""
+    header = (
+        "| Tier | Reference vs. Baseline | Δ All SW-F1 (95% CI) | Boot p | "
+        "Δ In SW-F1 (95% CI) | Δ Both-Hit % (R/B) | McNemar p |"
+    )
+    sep = "| :--- | :--- | :---: | :---: | :---: | :---: | :---: |"
+    lines = [header, sep]
+    for r in stat_rows:
+        lines.append(
+            f"| {r['student_tier']} | `{r['baseline_method']}` | "
+            f"{r['delta_all_sw_f1_pct']:+.1f} [{r['all_sw_f1_ci_low_pct']:+.1f}, {r['all_sw_f1_ci_high_pct']:+.1f}] | "
+            f"{r['all_sw_f1_p_value']:.4f} | "
+            f"{r['delta_in_sw_f1_pct']:+.1f} [{r['in_sw_f1_ci_low_pct']:+.1f}, {r['in_sw_f1_ci_high_pct']:+.1f}] | "
+            f"{r['delta_both_hit_pct']:+.1f} ({r['ref_only_hits']}/{r['base_only_hits']}) | "
+            f"{r['both_hit_mcnemar_p']:.4f} |"
         )
     return "\n".join(lines)
 
@@ -1212,16 +1873,24 @@ def run_general_domain_benchmark(
     methods: Sequence[str] = METHODS_ORDER,
     qa_fn: Optional[Callable[[str, str, str], str]] = None,
     resume: bool = True,
+    embed_model: str = DEFAULT_EMBED_MODEL,
+    embed_backend: str = "auto",
+    embed_fn: Optional[Callable[[Sequence[str]], List[List[float]]]] = None,
+    n_bootstrap: int = 2000,
 ) -> Dict[str, Any]:
     """
-    Execute the crash-safe 4-way general-domain multi-hop evaluation across one or
-    more Student LLM tiers (or an offline `qa_fn` callback for unit testing/dry-runs).
+    Execute the crash-safe 7-way general-domain multi-hop evaluation across one or
+    more Student LLM tiers (or an offline `qa_fn` callback for unit testing/dry-runs),
+    computing paired bootstrap 95% CIs and exact binomial McNemar significance tests.
     """
     out_path = Path(out_dir)
     out_path.mkdir(parents=True, exist_ok=True)
     detail_csv = out_path / "detailed_general_domain_v063.csv"
     summary_csv = out_path / "summary_general_domain_v063.csv"
     swf1_json = out_path / "swf1_weights_general_v063.json"
+    stats_csv = out_path / "stats_significance_general_v063.csv"
+    stats_json = out_path / "stats_significance_general_v063.json"
+    dense_cache = out_path / "dense_doc_embeddings_v063.json"
 
     indexer = TopologicalIndexer(hyper)
     eff_tau = effective_tau_bm25(
@@ -1239,6 +1908,24 @@ def run_general_domain_benchmark(
     )
     bridge_retriever = HyperOnto2HopBridgeRetriever(hyper=hyper, doc_texts=doc_texts)
     seed_grounder = PrecisionIDFSeedGrounder(hyper=hyper)
+
+    embed_base_url = getattr(navigator, "base_url", "http://localhost:11434")
+    if embed_backend == "auto" and not embed_fn and all(c is None for _, c in student_specs):
+        effective_embed_backend = "offline"
+    else:
+        effective_embed_backend = embed_backend
+
+    dense_index = DenseEmbeddingIndex(
+        doc_texts=doc_texts,
+        base_url=embed_base_url,
+        embed_model=embed_model,
+        cache_path=dense_cache,
+        embed_fn=embed_fn,
+        backend=effective_embed_backend,
+    )
+    bin_hyper = project_hyperontology_to_binary_kg(hyper)
+    bin_indexer = TopologicalIndexer(bin_hyper)
+    binary_kg_bundle = (bin_hyper, bin_indexer)
 
     detailed_rows: List[Dict[str, Any]] = []
     done_keys: Set[Tuple[str, str, str]] = set()
@@ -1286,6 +1973,8 @@ def run_general_domain_benchmark(
                     indexer=indexer,
                     eff_tau=eff_tau,
                     nav_cache=nav_cache,
+                    dense_index=dense_index,
+                    binary_kg_bundle=binary_kg_bundle,
                 )
 
                 retrieved_ids = list(ret["retrieved_doc_ids"])
@@ -1361,8 +2050,19 @@ def run_general_domain_benchmark(
                     since_ckpt = 0
 
     atomic_write_csv(detail_csv, detailed_rows, fieldnames=fieldnames)
-    summary_rows, sw_info = aggregate_benchmark_summary(detailed_rows, items)
+    summary_rows, sw_info = aggregate_benchmark_summary(
+        detailed_rows,
+        items,
+        n_bootstrap=n_bootstrap,
+    )
+    stat_rows = compute_statistical_comparisons(
+        detailed_rows,
+        items,
+        n_resamples=n_bootstrap,
+    )
     atomic_write_csv(summary_csv, summary_rows)
+    atomic_write_csv(stats_csv, stat_rows)
+    atomic_write_json(stats_json, stat_rows)
     atomic_write_json(
         swf1_json,
         {
@@ -1370,6 +2070,7 @@ def run_general_domain_benchmark(
             "soft_card": sw_info["soft_card"],
             "n_eff": sw_info["n_eff"],
             "eff_tau_bm25": eff_tau,
+            "dense_backend": dense_index.active_backend,
             "query_weights": {
                 it.query_id: round(float(sw_info["weights"][i]), 6)
                 for i, it in enumerate(items)
@@ -1380,12 +2081,18 @@ def run_general_domain_benchmark(
     return {
         "detailed_rows": detailed_rows,
         "summary_rows": summary_rows,
+        "significance_rows": stat_rows,
         "swf1_info": sw_info,
         "eff_tau_bm25": eff_tau,
+        "dense_backend": dense_index.active_backend,
         "markdown_table": format_markdown_summary_table(summary_rows),
+        "significance_markdown_table": format_markdown_significance_table(stat_rows),
         "paths": {
             "detailed_csv": str(detail_csv),
             "summary_csv": str(summary_csv),
+            "stats_csv": str(stats_csv),
+            "stats_json": str(stats_json),
             "swf1_json": str(swf1_json),
+            "dense_cache": str(dense_cache),
         },
     }

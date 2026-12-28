@@ -17,6 +17,7 @@ from unittest.mock import patch
 import pytest
 
 from auto_hyperontology import (
+    DenseEmbeddingIndex,
     HyperEdge,
     HyperNode,
     Hyperontology,
@@ -26,7 +27,11 @@ from auto_hyperontology import (
     classify_hop_visibility,
     compile_general_domain_hyperontology,
     compute_similarity_weights,
+    compute_statistical_comparisons,
+    mcnemar_exact_test,
     normalize_multihop_records,
+    paired_bootstrap_ci,
+    project_hyperontology_to_binary_kg,
     run_general_domain_benchmark,
     score_qa_prediction,
     validate_rocm_model_tag,
@@ -37,6 +42,7 @@ from auto_hyperontology.general_domain_benchmark import (
     extract_final_answer,
     normalize_qa_answer,
 )
+from auto_hyperontology.topology import _is_prime
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 
@@ -261,25 +267,38 @@ def test_end_to_end_offline_general_domain_benchmark_harness(tmp_path: Path):
     by_method = {r["method"]: r for r in report["summary_rows"]}
     assert set(by_method.keys()) == {
         "Plaintext_BM25_Top3",
+        "Plaintext_Dense_Top3",
+        "Hybrid_BM25_Dense_RRF_Top3",
+        "BinaryKG_k2_Clique_2Hop",
         "SystemOne_ProvAnchored_Hybrid",
         "HyperOnto_2Hop_Bridge_ProvHybrid",
         "HyperOnto_2Hop_Bridge_EdgesOnly",
     }
+    assert report["dense_backend"] == "offline_hash"
+    assert len(report["significance_rows"]) == 6
 
     bridge = by_method["HyperOnto_2Hop_Bridge_ProvHybrid"]
     single = by_method["SystemOne_ProvAnchored_Hybrid"]
     bm25 = by_method["Plaintext_BM25_Top3"]
+    dense = by_method["Plaintext_Dense_Top3"]
+    rrf = by_method["Hybrid_BM25_Dense_RRF_Top3"]
 
     assert bridge["implicit_both_hit_pct"] == 100.0
     assert bridge["implicit_both_hit_pct"] > single["implicit_both_hit_pct"]
     assert bridge["oos_refusal_pct"] == 100.0
     assert bm25["oos_refusal_pct"] == 0.0
+    assert dense["oos_refusal_pct"] == 0.0
+    assert rrf["oos_refusal_pct"] == 0.0
     assert bridge["all_sw_f1_pct"] > bm25["all_sw_f1_pct"]
+    assert bridge["all_sw_f1_ci_low_pct"] <= bridge["all_sw_f1_pct"] <= bridge["all_sw_f1_ci_high_pct"]
     assert bridge["trace_verified_pct"] == 100.0
 
     # Verify resumable checkpoint files exist and are non-empty
     assert (tmp_path / "detailed_general_domain_v063.csv").exists()
     assert (tmp_path / "summary_general_domain_v063.csv").exists()
+    assert (tmp_path / "stats_significance_general_v063.csv").exists()
+    assert (tmp_path / "stats_significance_general_v063.json").exists()
+    assert (tmp_path / "dense_doc_embeddings_v063.json").exists()
     assert (tmp_path / "swf1_weights_general_v063.json").exists()
     assert (tmp_path / "hyperonto_audit_general_v063.json").exists()
 
@@ -309,11 +328,16 @@ def test_cli_offline_dry_run_and_colab_notebook_syntax(tmp_path: Path):
     )
     assert proc.returncode == 0, f"STDERR:\n{proc.stderr}\nSTDOUT:\n{proc.stdout}"
     summary_csv = tmp_path / "summary_general_domain_v063.csv"
+    stats_csv = tmp_path / "stats_significance_general_v063.csv"
     assert summary_csv.exists()
+    assert stats_csv.exists()
     with open(summary_csv, "r", encoding="utf-8", newline="") as fh:
         rows = list(csv.DictReader(fh))
-    assert len(rows) == 4
+    assert len(rows) == 7
     assert "HyperOnto_2Hop_Bridge_ProvHybrid" in proc.stdout
+    assert "Hybrid_BM25_Dense_RRF_Top3" in proc.stdout
+    assert "BinaryKG_k2_Clique_2Hop" in proc.stdout
+    assert "Paired Statistical Significance" in proc.stdout
 
     nb_path = REPO_ROOT / "notebooks" / "Auto_Hyperontology_v06_3_GeneralDomain_MultiHop.ipynb"
     assert nb_path.exists()
@@ -327,3 +351,89 @@ def test_cli_offline_dry_run_and_colab_notebook_syntax(tmp_path: Path):
             if not ln.lstrip().startswith("!")
         ]
         ast.parse("\n".join(src_lines), filename=f"{nb_path.name}#cell_{idx}")
+
+
+def test_dense_index_and_rrf_fusion_offline(tmp_path: Path):
+    doc_texts = {
+        "doc_astro": "Cassini spacecraft entered Saturnian orbit and relayed telemetry from Huygens probe on Titan.",
+        "doc_arch": "Gothic cathedral nave vaults transfer lateral thrust via flying buttress ribs into limestone piers.",
+        "doc_music": "Baroque fugue counterpoint interweaves polyphonic subjects across independent vocal voices.",
+        "doc_geo": "Oceanic basalt slabs subduct along the Mariana trench inducing hydrous mantle melting.",
+    }
+    cache_file = tmp_path / "dense_cache.json"
+    idx1 = DenseEmbeddingIndex(doc_texts, cache_path=cache_file, backend="offline")
+    assert idx1.active_backend == "offline_hash"
+    assert cache_file.exists()
+
+    ranked_dense = idx1.rank("Saturnian orbit telemetry Huygens probe Titan", top_k=3)
+    assert ranked_dense[0][0] == "doc_astro"
+
+    # Reload from atomic cache
+    idx2 = DenseEmbeddingIndex(doc_texts, cache_path=cache_file, backend="offline")
+    assert idx2.rank("Gothic cathedral flying buttress limestone piers", top_k=1)[0][0] == "doc_arch"
+
+    # Verify RRF fusion combines BM25 and Dense rankings properly
+    bm25_mock = [("doc_geo", 8.0), ("doc_astro", 7.5), ("doc_arch", 1.0)]
+    rrf = idx2.rrf_rank("Saturnian orbit telemetry Huygens probe Titan", bm25_ranked=bm25_mock, top_k=3, rrf_k=60)
+    assert rrf[0][0] == "doc_astro"
+    assert rrf[0][1] > rrf[1][1]
+
+
+def test_binary_kg_k2_clique_projection():
+    hyper = Hyperontology(name="NaryToBinaryTest")
+    for nid in ("n_a", "n_b", "n_c", "n_d"):
+        hyper.add_node(HyperNode(id=nid, name=nid.upper()))
+    # k=3 edge -> 3 binary edges; k=4 edge -> 6 binary edges => total 9 dyadic edges
+    hyper.add_edge(
+        HyperEdge(
+            id="e_triad",
+            nodes=["n_a", "n_b", "n_c"],
+            relation="interacts",
+            provenance={"doc_id": "doc_1"},
+            notes="Triadic interaction among vertices A, B, and C.",
+        )
+    )
+    hyper.add_edge(
+        HyperEdge(
+            id="e_quad",
+            nodes=["n_a", "n_b", "n_c", "n_d"],
+            relation="coordinates",
+            provenance={"doc_id": "doc_2"},
+            notes="Tetradic coordination across vertices A, B, C, and D.",
+        )
+    )
+    TopologicalIndexer(hyper)
+
+    bin_hyper = project_hyperontology_to_binary_kg(hyper)
+    assert len(bin_hyper.edges) == 9
+    assert all(e.cardinality == 2 for e in bin_hyper.edges.values())
+    assert all(_is_prime(n.prime_label) for n in bin_hyper.nodes.values())
+    bin_idx = TopologicalIndexer(bin_hyper)
+    assert bin_idx.verify_crt_keys()["all_valid"] is True
+
+
+def test_paired_bootstrap_ci_and_mcnemar_exact():
+    # Strictly dominating paired scores -> positive CI and p < 0.01
+    scores_a = [1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0]
+    scores_b = [0.0, 0.0, 0.2, 0.0, 0.1, 0.0, 0.0, 0.2, 0.0, 0.0]
+    res_dom = paired_bootstrap_ci(scores_a, scores_b, n_resamples=1000, seed=7)
+    assert res_dom["delta_pct"] > 90.0
+    assert res_dom["ci_low_pct"] > 80.0
+    assert res_dom["p_value"] < 0.01
+
+    # Identical scores -> delta 0 and p == 1.0
+    res_eq = paired_bootstrap_ci(scores_a, scores_a, n_resamples=1000, seed=7)
+    assert res_eq["delta_pct"] == 0.0
+    assert res_eq["p_value"] == 1.0
+
+    # Exact binomial McNemar: 10 wins vs 0 losses -> p = 2 * 0.5^10 = 0.001953
+    mc = mcnemar_exact_test([1] * 10, [0] * 10)
+    assert mc["a_only"] == 10
+    assert mc["b_only"] == 0
+    assert mc["discordant"] == 10
+    assert mc["p_value"] == pytest.approx(2.0 * (0.5 ** 10), abs=1e-6)
+
+    # Identical binary hits -> p == 1.0
+    mc_eq = mcnemar_exact_test([1, 0, 1, 0], [1, 0, 1, 0])
+    assert mc_eq["p_value"] == 1.0
+    assert compute_statistical_comparisons([], []) == []

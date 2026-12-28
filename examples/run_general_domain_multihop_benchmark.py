@@ -32,6 +32,7 @@ from auto_hyperontology.extractor import OllamaClient
 from auto_hyperontology.general_domain_benchmark import (
     DEFAULT_COMPILER_MODEL,
     DEFAULT_DECISION_MODEL,
+    DEFAULT_EMBED_MODEL,
     MultiHopQAItem,
     build_navigator,
     build_oos_items,
@@ -676,13 +677,15 @@ def main(argv: List[str] | None = None) -> int:
     parser.add_argument("--dataset", choices=["hotpotqa", "2wikimultihopqa", "synthetic"], default="hotpotqa")
     parser.add_argument("--dataset-path", default=None, help="Optional local JSON/JSONL dataset snapshot")
     parser.add_argument("--split", default="validation")
-    parser.add_argument("--n-questions", type=int, default=60)
+    parser.add_argument("--n-questions", type=int, default=50)
     parser.add_argument("--n-oos", type=int, default=20)
     parser.add_argument("--max-distractors-per-q", type=int, default=2)
     parser.add_argument("--seed", type=int, default=42)
     parser.add_argument("--ollama-url", default=os.environ.get("OLLAMA_URL", "https://api.intuytia.com"))
     parser.add_argument("--compiler-model", default=DEFAULT_COMPILER_MODEL)
     parser.add_argument("--decision-model", default=DEFAULT_DECISION_MODEL)
+    parser.add_argument("--embed-model", default=DEFAULT_EMBED_MODEL)
+    parser.add_argument("--embed-backend", choices=["auto", "ollama", "offline"], default="auto")
     parser.add_argument(
         "--student-models",
         default="4B=qwen3:4b-instruct-2507-q4_K_M,8B=qwen3:8b",
@@ -736,11 +739,16 @@ def main(argv: List[str] | None = None) -> int:
             checkpoint_every=8,
             qa_fn=_make_offline_qa_fn(items),
             resume=False,
+            embed_model=args.embed_model,
+            embed_backend="offline",
         )
         print(f"[OFFLINE DRY-RUN] Audit passed={audit['passed']} | nodes={audit['n_nodes']} | edges={audit['n_edges']} | non_primes={audit['non_prime_node_count']}")
-        print(f"[OFFLINE DRY-RUN] eff_tau_bm25={report['eff_tau_bm25']} | SoftCard={report['swf1_info']['soft_card']:.2f}/{len(items)}")
+        print(f"[OFFLINE DRY-RUN] eff_tau_bm25={report['eff_tau_bm25']} | dense_backend={report['dense_backend']} | SoftCard={report['swf1_info']['soft_card']:.2f}/{len(items)}")
         print()
         print(report["markdown_table"])
+        print()
+        print("Paired Statistical Significance (vs. HyperOnto_2Hop_Bridge_ProvHybrid):")
+        print(report["significance_markdown_table"])
         print()
         print(f"Artifacts saved to: {out_dir}")
         return 0
@@ -748,6 +756,7 @@ def main(argv: List[str] | None = None) -> int:
     # Live ROCm MI210 run
     compiler_model = validate_rocm_model_tag(args.compiler_model)
     decision_model = validate_rocm_model_tag(args.decision_model)
+    embed_model = validate_rocm_model_tag(args.embed_model)
     student_specs = _parse_student_specs(args.student_models, base_url=args.ollama_url)
 
     if args.dataset == "synthetic":
@@ -795,8 +804,13 @@ def main(argv: List[str] | None = None) -> int:
         scale_tau_for_small_corpus=True,
         checkpoint_every=10,
         resume=True,
+        embed_model=embed_model,
+        embed_backend=args.embed_backend,
     )
+    print(f"[DENSE BACKEND] {report['dense_backend']}")
     print(report["markdown_table"])
+    print("\nPaired Statistical Significance (vs. HyperOnto_2Hop_Bridge_ProvHybrid):")
+    print(report["significance_markdown_table"])
     print(f"\nArtifacts saved to: {out_dir}")
     return 0
 
