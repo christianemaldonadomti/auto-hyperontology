@@ -70,9 +70,9 @@ from auto_hyperontology.topology import TopologicalIndexer
 # ROCm HARDWARE GUARDRAILS
 # =============================================================================
 
-DEFAULT_COMPILER_MODEL = "qwen4:latest"
+DEFAULT_COMPILER_MODEL = "qwen3:8b"
 DEFAULT_DECISION_MODEL = "nimble-v3:9b-q4_K_M"
-DEFAULT_EMBED_MODEL = "nomic-embed-text"
+DEFAULT_EMBED_MODEL = "nomic-embed-text-v2-moe:latest"
 DEFAULT_STUDENT_MODELS: List[Tuple[str, str]] = [
     ("4B", "qwen3:4b-instruct-2507-q4_K_M"),
     ("8B", "qwen3:8b"),
@@ -602,25 +602,14 @@ class PrecisionIDFSeedGrounder:
 # GENERAL-DOMAIN COMPILER (NO-FALLBACK, STREAMING, RESUMABLE)
 # =============================================================================
 
-GENERAL_DOMAIN_COMPILER_PROMPT = """You are a formal general-domain hyperontology compiler (Auto-Hyperontology v0.6.3 MTT schema).
-Extract a grounded n-ary hypergraph strictly from the encyclopedic paragraph below.
+GENERAL_DOMAIN_COMPILER_PROMPT = """You are a concise general-domain hyperontology compiler (Auto-Hyperontology v0.6.3).
+Extract a grounded n-ary hypergraph strictly from the paragraph below.
 
 RULES:
 1. NEVER create meta/header nodes like "pmid", "question", "background", "methods", "results", or "conclusion".
-2. Use canonical, reusable snake_case node IDs for named people, organizations, works, places, dates, and concepts so entities appearing across multiple articles share the exact same ID.
-3. "nodes": list of 4 to 12 entities/events/concepts/attributes, each with:
-   - "id": concise snake_case identifier (e.g., "hubble_space_telescope", "edwin_hubble")
-   - "name": canonical name
-   - "categories": 1-2 from ["Concept", "Property", "Process", "Structure", "Function", "Evidence"]
-   - "labels": 2-4 concise synonyms or descriptive keywords
-   - "attributes": dict preserving exact dates, locations, quantities, and roles from the text
-4. "hyperedges": list of 3 to 8 n-ary factual relations connecting 2+ node IDs simultaneously, each with:
-   - "id": descriptive snake_case identifier (e.g., "h_launch_1990_orbit")
-   - "type": one of ["CausalLink", "StudyRelation", "PropertyCoverage", "Supports", "Composition", "Process", "Evidence"]
-   - "relation": specific predicate verb phrase
-   - "connects": list of 2+ participating node IDs from "nodes"
-   - "lf_operator": one of ["CausFunc0", "LiquFunc0", "Func0", "Oper1", "Oper2", "Fact0", "Manif", "Instr", "Fin", "Cont", "Perm", "Neutral"]
-   - "notes": complete, unclipped 1-2 sentence factual statement preserving exact names, dates, and quantities.
+2. Return 4 to 7 nodes with canonical, reusable snake_case IDs for named people, works, organizations, places, and dates (no role prefixes or parentheticals, e.g., "shirley_temple", "chief_of_protocol").
+3. Each node has: "id", "name", "categories" (1-2 from ["Concept","Property","Process","Structure","Function","Evidence"]), "labels" (1-3 keywords), "attributes" (dict of key facts/dates/roles).
+4. Return 3 to 4 hyperedges connecting 2+ node IDs from "nodes". Each has: "id" (snake_case), "type" (one of ["CausalLink","StudyRelation","PropertyCoverage","Supports","Composition","Process","Evidence"]), "relation" (concise predicate verb phrase), "connects" (list of 2+ node IDs), "lf_operator" (one of ["CausFunc0","LiquFunc0","Func0","Oper1","Oper2","Fact0","Manif","Instr","Fin","Cont","Perm","Neutral"]), and "notes" (one factual sentence >= 25 characters preserving names, dates, and quantities).
 
 Return ONLY strictly valid JSON: {"nodes": [...], "hyperedges": [...]}"""
 
@@ -704,20 +693,27 @@ def compile_general_domain_hyperontology(
         since_ckpt = 0
         for did in target_doc_ids:
             text = doc_texts[did]
-            try:
-                doc_hyper = extractor.extract_from_text(
-                    text=text,
-                    default_domain=did,
-                    doc_id=did,
-                    strict_no_fallback=True,
-                )
-                _merge_doc_hyperontology(hyper, doc_hyper, did)
-                compiled_ids.add(did)
-                consecutive_errs = 0
-                since_ckpt += 1
-            except (StrictExtractionError, ValueError, RuntimeError) as exc:
+            last_exc: Optional[Exception] = None
+            compiled_ok = False
+            for _attempt in range(2):
+                try:
+                    doc_hyper = extractor.extract_from_text(
+                        text=text,
+                        default_domain=did,
+                        doc_id=did,
+                        strict_no_fallback=True,
+                    )
+                    _merge_doc_hyperontology(hyper, doc_hyper, did)
+                    compiled_ids.add(did)
+                    consecutive_errs = 0
+                    since_ckpt += 1
+                    compiled_ok = True
+                    break
+                except (StrictExtractionError, ValueError, RuntimeError) as exc:
+                    last_exc = exc
+            if not compiled_ok and last_exc is not None:
                 consecutive_errs += 1
-                failures.append({"phase": phase, "doc_id": did, "error": str(exc)})
+                failures.append({"phase": phase, "doc_id": did, "error": str(last_exc)})
                 atomic_write_json(fail_path, failures)
                 if consecutive_errs >= max_consecutive_failures:
                     TopologicalIndexer(hyper)
@@ -725,8 +721,8 @@ def compile_general_domain_hyperontology(
                     atomic_write_json(meta_path, sorted(compiled_ids))
                     raise RuntimeError(
                         f"Aborting compilation after {consecutive_errs} consecutive errors "
-                        f"(last doc_id={did}): {exc}"
-                    ) from exc
+                        f"(last doc_id={did}): {last_exc}"
+                    ) from last_exc
 
             if since_ckpt >= max(1, int(checkpoint_every)):
                 TopologicalIndexer(hyper)
@@ -1713,7 +1709,7 @@ def build_navigator(
         return SystemOneNavigator(
             base_url=base_url,
             model=decision_model,
-            timeout=15,
+            timeout=30,
             max_hops=3,
             base_token_budget=1600,
         )
@@ -1945,6 +1941,30 @@ def run_general_domain_benchmark(
 
     nav_cache: Dict[str, Tuple[List[Any], bool, bool, float]] = {}
     since_ckpt = 0
+
+    kg_methods_present = any(
+        m not in ("Plaintext_BM25_Top3", "Plaintext_Dense_Top3", "Hybrid_BM25_Dense_RRF_Top3")
+        for m in methods
+    )
+    if kg_methods_present:
+        for item in items:
+            if item.question in nav_cache:
+                continue
+            retrieve_for_method(
+                method="SystemOne_ProvAnchored_Hybrid",
+                question=item.question,
+                doc_texts=doc_texts,
+                prov_hybrid=prov_hybrid,
+                bridge_retriever=bridge_retriever,
+                seed_grounder=seed_grounder,
+                navigator=navigator,
+                hyper=hyper,
+                indexer=indexer,
+                eff_tau=eff_tau,
+                nav_cache=nav_cache,
+                dense_index=dense_index,
+                binary_kg_bundle=binary_kg_bundle,
+            )
 
     for tier, client in student_specs:
         if client is not None:

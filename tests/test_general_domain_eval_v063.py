@@ -437,3 +437,98 @@ def test_paired_bootstrap_ci_and_mcnemar_exact():
     mc_eq = mcnemar_exact_test([1, 0, 1, 0], [1, 0, 1, 0])
     assert mc_eq["p_value"] == 1.0
     assert compute_statistical_comparisons([], []) == []
+
+
+def test_ollama_client_json_format_payload(monkeypatch):
+    """OllamaClient(json_format=True) must include format='json' in /api/generate payload."""
+    from unittest.mock import MagicMock
+    from auto_hyperontology import extractor
+
+    captured = {}
+
+    def fake_post(url, headers=None, json=None, stream=None, timeout=None):
+        captured["url"] = url
+        captured["json"] = json
+        resp = MagicMock()
+        resp.raise_for_status.return_value = None
+        resp.iter_lines.return_value = ['{"response":"{}","done":true}']
+        resp.close.return_value = None
+        return resp
+
+    monkeypatch.setattr(extractor.requests, "post", fake_post)
+    client = extractor.OllamaClient(base_url="http://example.invalid", model="qwen3:8b", json_format=True)
+    out = client.generate("hello")
+    assert out == "{}"
+    assert captured["json"]["format"] == "json"
+    assert captured["json"]["stream"] is True
+    assert captured["json"]["think"] is False
+
+
+def test_system_one_verified_schema_and_fallbacks(monkeypatch):
+    """SystemOneNavigator must send the verified state/questions schema and gate OPT_OUT / low confidence."""
+    from unittest.mock import MagicMock
+    from auto_hyperontology import navigator as nav_mod
+
+    state = nav_mod.NavigationState(
+        hop=0,
+        max_hops=3,
+        max_soft_cos=0.45,
+        mean_soft_cos=0.35,
+        lf_intent_match=False,
+        polarity_conflict=False,
+        seed_coverage=1.0,
+        distinct_domains=2,
+        max_raptor_tier=0,
+        mean_arity=2.5,
+        candidate_count=4,
+        selected_count=2,
+        estimated_tokens=300,
+        token_budget=1600,
+        raptor_layer="L2",
+    )
+    nav = nav_mod.SystemOneNavigator(base_url="http://example.invalid", model="nimble-v3:9b-q4_K_M")
+
+    # 1. Valid STOP response under verified /v1/systemone schema
+    captured = {}
+
+    def post_stop(url, headers=None, json=None, timeout=None):
+        captured["payload"] = json
+        resp = MagicMock()
+        resp.status_code = 200
+        resp.json.return_value = {
+            "answers": {"action": {"choice": "STOP", "confidence": 0.92, "probabilities": {"STOP": 0.92}}}
+        }
+        return resp
+
+    monkeypatch.setattr(nav_mod.requests, "post", post_stop)
+    action, rationale = nav.decide(state, "Who directed the film?")
+    assert action == nav_mod.NavigationAction.STOP
+    assert "state" in captured["payload"] and "questions" in captured["payload"]
+    assert "action" in captured["payload"]["questions"]
+    assert "System-One router selected STOP" in rationale
+
+    # 2. OPT_OUT defers to DecisionTree
+    def post_opt_out(url, headers=None, json=None, timeout=None):
+        resp = MagicMock()
+        resp.status_code = 200
+        resp.json.return_value = {
+            "answers": {"action": {"choice": "OPT_OUT", "confidence": 0.80, "probabilities": {"OPT_OUT": 0.80}}}
+        }
+        return resp
+
+    monkeypatch.setattr(nav_mod.requests, "post", post_opt_out)
+    _, rationale = nav.decide(state, "Ambiguous question?")
+    assert "fallback->DecisionTree" in rationale
+
+    # 3. Low confidence defers to DecisionTree
+    def post_low_conf(url, headers=None, json=None, timeout=None):
+        resp = MagicMock()
+        resp.status_code = 200
+        resp.json.return_value = {
+            "answers": {"action": {"choice": "EXPAND_1HOP", "confidence": 0.12, "probabilities": {"EXPAND_1HOP": 0.12}}}
+        }
+        return resp
+
+    monkeypatch.setattr(nav_mod.requests, "post", post_low_conf)
+    _, rationale = nav.decide(state, "Uncertain question?")
+    assert "fallback->DecisionTree" in rationale

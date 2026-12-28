@@ -573,12 +573,33 @@ class TOPSISNavigator(DecisionTreeNavigator):
         return scored
 
 
+SYSTEMONE_ACTION_CRITERIA: Dict[str, str] = {
+    "STOP": "Top matched hyperedges are relevant and evidence is sufficient (max_soft_cos >= 0.25 and seed_coverage >= 0.75).",
+    "EXPAND_1HOP": "Question is in-domain, but seed coverage < 0.75 or adjacent 1-hop hyperedges are needed.",
+    "PRIME_JUMP": "In-domain RAPTOR L2 query constrained to <2 scopes and has not yet executed a prime jump.",
+    "SCALE_BUDGET": "In-domain RAPTOR L2 query under compact token budget (< 3000 tokens).",
+    "EARLY_REFUSE": "Query is clearly out of scope or unrelated to all top matched hyperedges (and max_soft_cos < 0.18).",
+    "OPT_OUT": "State is ambiguous, borderline, or uncertain; defer to deterministic DecisionTree policy.",
+}
+
+SYSTEMONE_INSTRUCTIONS = (
+    "Select the best navigation action. Choose OPT_OUT if uncertain. "
+    "Choose EARLY_REFUSE only when clearly off-topic and max_soft_cos is low."
+)
+
+
 class SystemOneNavigator(TOPSISNavigator):
     """
     Closed-set Decision Model Router targeting Ollama's native `/v1/systemone`
-    endpoint (or structured JSON fallback) to pick strictly from VALID_ACTIONS.
-    Falls back cleanly to deterministic TOPSIS + DecisionTree rules if the
-    remote router endpoint is unreachable.
+    endpoint to pick strictly from VALID_ACTIONS (+ OPT_OUT).
+
+    Request schema: ``{"model", "state": {question, top_matched_hyperedges,
+    metrics_summary}, "questions": {"action": {"type": "choice", ...}}}``.
+    Response schema: ``{"answers": {"action": {"choice", "probabilities", "confidence"}}}``.
+
+    Certainty gating: OPT_OUT, low confidence (< ``min_confidence``), invalid
+    choices and unguarded EARLY_REFUSE decisions defer to the deterministic
+    TOPSIS + DecisionTree policy. Any transport failure also falls back cleanly.
     """
     name = "SystemOneNavigator"
 
@@ -586,32 +607,107 @@ class SystemOneNavigator(TOPSISNavigator):
         self,
         base_url: str = "http://localhost:11434",
         model: str = "systemone",
-        timeout: int = 15,
+        timeout: int = 30,
         max_hops: int = 3,
         base_token_budget: int = 1600,
+        min_confidence: float = 0.35,
+        refuse_prob_threshold: float = 0.70,
+        refuse_guard_cos: float = 0.35,
     ):
         super().__init__(max_hops=max_hops, base_token_budget=base_token_budget)
         self.base_url = base_url.rstrip("/")
         self.model = model
         self.timeout = timeout
+        self.min_confidence = float(min_confidence)
+        self.refuse_prob_threshold = float(refuse_prob_threshold)
+        self.refuse_guard_cos = float(refuse_guard_cos)
         self.headers = {
             "Content-Type": "application/json",
             "ngrok-skip-browser-warning": "true",
         }
+        self._last_top_edges: List[str] = []
+
+    def rank_edges(
+        self,
+        indexer: TopologicalIndexer,
+        candidate_edges: List[HyperEdge],
+        seed_nodes: List[str],
+        question: str,
+        lam: float = 0.55,
+    ) -> List[Tuple[HyperEdge, float]]:
+        ranked = super().rank_edges(indexer, candidate_edges, seed_nodes, question, lam=lam)
+        q_vec = sngram_feature_vector(question)
+        scored: List[Tuple[float, str]] = []
+        for edge, _ in ranked[:6]:
+            sc = soft_cosine_similarity(q_vec, sngram_feature_vector(f"{edge.relation} {edge.notes}".strip()))
+            notes = (edge.notes or "").strip()
+            if len(notes) > 160:
+                notes = notes[:157].rstrip() + "..."
+            scored.append((sc, f"[{edge.id}] (sc={sc:.2f}) relation='{edge.relation}' | notes='{notes}'"))
+        scored.sort(key=lambda x: x[0], reverse=True)
+        self._last_top_edges = [s for _, s in scored[:3]]
+        return ranked
+
+    def build_payload(self, state: NavigationState, question: str) -> Dict[str, Any]:
+        metrics = (
+            f"Hop {state.hop}/{state.max_hops}, RAPTOR {state.raptor_layer}, "
+            f"max_soft_cos={state.max_soft_cos:.3f}, seed_coverage={state.seed_coverage:.2f}, "
+            f"domains={state.distinct_domains}, selected={state.selected_count}/{state.candidate_count}, "
+            f"tokens={state.estimated_tokens}/{state.token_budget}."
+        )
+        return {
+            "model": self.model,
+            "state": {
+                "question": question,
+                "top_matched_hyperedges": list(self._last_top_edges[:3]) or ["None"],
+                "metrics_summary": metrics,
+            },
+            "questions": {
+                "action": {
+                    "type": "choice",
+                    "instructions": SYSTEMONE_INSTRUCTIONS,
+                    "criteria": dict(SYSTEMONE_ACTION_CRITERIA),
+                }
+            },
+        }
+
+    @staticmethod
+    def parse_response(data: Any) -> Tuple[str, float, Dict[str, float]]:
+        """Return (choice, confidence, probabilities); tolerant of the legacy flat schema."""
+        if not isinstance(data, dict):
+            return "", 0.0, {}
+        ans = (data.get("answers") or {}).get("action") if isinstance(data.get("answers"), dict) else None
+        if isinstance(ans, dict):
+            choice = str(ans.get("choice") or "").strip().upper()
+            try:
+                conf = float(ans.get("confidence", 0.0) or 0.0)
+            except (TypeError, ValueError):
+                conf = 0.0
+            probs_raw = ans.get("probabilities") or {}
+            probs: Dict[str, float] = {}
+            if isinstance(probs_raw, dict):
+                for k, v in probs_raw.items():
+                    try:
+                        probs[str(k).upper()] = float(v)
+                    except (TypeError, ValueError):
+                        continue
+            if conf == 0.0 and choice in probs:
+                conf = probs[choice]
+            return choice, conf, probs
+        # Legacy flat schema: {"choice": "STOP"} or {"action": "STOP"}
+        choice = str(data.get("choice") or data.get("action") or "").strip().upper()
+        return choice, (1.0 if choice else 0.0), {}
+
+    def _fallback(self, state: NavigationState, question: str, why: str) -> Tuple[NavigationAction, str]:
+        action, rationale = super().decide(state, question)
+        return action, f"[fallback->DecisionTree:{why}] {rationale}"
 
     def decide(self, state: NavigationState, question: str) -> Tuple[NavigationAction, str]:
         # Hard safety gate before calling any model
         if state.candidate_count == 0:
             return NavigationAction.EARLY_REFUSE, "No candidate hyperedges exist in H_D."
 
-        payload = {
-            "model": self.model,
-            "choices": sorted(VALID_ACTIONS),
-            "input": {
-                "question": question,
-                "state": state.to_dict(),
-            },
-        }
+        payload = self.build_payload(state, question)
         try:
             r = requests.post(
                 f"{self.base_url}/v1/systemone",
@@ -619,17 +715,28 @@ class SystemOneNavigator(TOPSISNavigator):
                 json=payload,
                 timeout=self.timeout,
             )
-            if r.status_code == 200:
-                data = r.json()
-                raw_choice = str(data.get("choice") or data.get("action") or "").strip().upper()
-                if raw_choice in VALID_ACTIONS:
-                    return NavigationAction(raw_choice), f"System-One router selected {raw_choice}."
         except Exception:
-            pass
+            return self._fallback(state, question, "unreachable")
+        if getattr(r, "status_code", 0) != 200:
+            return self._fallback(state, question, f"http_{getattr(r, 'status_code', 0)}")
+        try:
+            choice, conf, probs = self.parse_response(r.json())
+        except Exception:
+            return self._fallback(state, question, "bad_json")
 
-        # Deterministic safe fallback when /v1/systemone is unavailable
-        action, rationale = super().decide(state, question)
-        return action, f"[fallback->DecisionTree] {rationale}"
+        if choice == "OPT_OUT":
+            return self._fallback(state, question, "opt_out")
+        if choice not in VALID_ACTIONS:
+            return self._fallback(state, question, "invalid_choice")
+        if conf < self.min_confidence:
+            return self._fallback(state, question, f"low_conf={conf:.2f}")
+        if choice == NavigationAction.EARLY_REFUSE.value:
+            p_refuse = probs.get("EARLY_REFUSE", conf)
+            if state.max_soft_cos >= self.refuse_guard_cos or (
+                state.max_soft_cos >= self.refuse_threshold and p_refuse < self.refuse_prob_threshold
+            ):
+                return self._fallback(state, question, "refuse_guard")
+        return NavigationAction(choice), f"System-One router selected {choice} (conf={conf:.2f})."
 
 
 _BM25_STOPWORDS: Set[str] = {

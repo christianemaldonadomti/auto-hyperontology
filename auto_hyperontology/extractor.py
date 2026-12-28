@@ -188,10 +188,12 @@ def ollama_generate_stream(
     timeout: Any = (20, 90),
     headers: Optional[Dict[str, str]] = None,
     extra_options: Optional[Dict[str, Any]] = None,
+    response_format: Optional[str] = None,
 ) -> str:
     """
     Cloudflare-safe streaming helper for Ollama `/api/generate`.
     Always streams NDJSON tokens with `think=False`, `keep_alive="20m"`, and `timeout=(20, 90)`.
+    Pass `response_format="json"` to enable Ollama grammar-constrained JSON decoding.
     """
     url = f"{base_url.rstrip('/')}/api/generate"
     opts: Dict[str, Any] = {
@@ -211,6 +213,8 @@ def ollama_generate_stream(
     }
     if system_prompt:
         payload["system"] = system_prompt
+    if response_format:
+        payload["format"] = response_format
 
     req_headers = headers or {
         "Content-Type": "application/json",
@@ -275,11 +279,13 @@ class OllamaClient:
         model: str = "llama3.2:3b",
         temperature: float = 0.1,
         timeout: Any = (20, 90),
+        json_format: bool = False,
     ):
         self.base_url = base_url.rstrip("/")
         self.model = model
         self.temperature = temperature
         self.timeout = timeout
+        self.json_format = bool(json_format)
         self.headers = {
             "Content-Type": "application/json",
             "ngrok-skip-browser-warning": "true",
@@ -311,6 +317,7 @@ class OllamaClient:
         num_predict: int = 2560,
         keep_alive: str = "20m",
         extra_options: Optional[Dict[str, Any]] = None,
+        response_format: Optional[str] = None,
     ) -> str:
         return ollama_generate_stream(
             base_url=self.base_url,
@@ -324,6 +331,7 @@ class OllamaClient:
             timeout=self.timeout,
             headers=self.headers,
             extra_options=extra_options,
+            response_format=response_format or ("json" if self.json_format else None),
         )
 
 

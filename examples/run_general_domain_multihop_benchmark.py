@@ -10,9 +10,10 @@ Compares:
 
 Usage (live against IPICYT Linux + AMD Instinct MI210 ROCm server):
     OLLAMA_URL=https://api.intuytia.com python3 examples/run_general_domain_multihop_benchmark.py \
-        --dataset hotpotqa --n-questions 60 --n-oos 20 \
-        --compiler-model qwen4:latest \
+        --dataset hotpotqa --n-questions 50 --n-oos 20 \
+        --compiler-model qwen3:8b \
         --decision-model nimble-v3:9b-q4_K_M \
+        --embed-model nomic-embed-text-v2-moe:latest --embed-backend ollama \
         --student-models 4B=qwen3:4b-instruct-2507-q4_K_M,8B=qwen3:8b
 
 Usage (100% offline smoke test, zero HTTP calls):
@@ -683,6 +684,7 @@ def main(argv: List[str] | None = None) -> int:
     parser.add_argument("--seed", type=int, default=42)
     parser.add_argument("--ollama-url", default=os.environ.get("OLLAMA_URL", "https://api.intuytia.com"))
     parser.add_argument("--compiler-model", default=DEFAULT_COMPILER_MODEL)
+    parser.add_argument("--no-json-format", action="store_true")
     parser.add_argument("--decision-model", default=DEFAULT_DECISION_MODEL)
     parser.add_argument("--embed-model", default=DEFAULT_EMBED_MODEL)
     parser.add_argument("--embed-backend", choices=["auto", "ollama", "offline"], default="auto")
@@ -777,6 +779,7 @@ def main(argv: List[str] | None = None) -> int:
         model=compiler_model,
         temperature=0.1,
         timeout=(20, 90),
+        json_format=not args.no_json_format,
     )
     hyper, audit = compile_general_domain_hyperontology(
         doc_texts=doc_texts,
