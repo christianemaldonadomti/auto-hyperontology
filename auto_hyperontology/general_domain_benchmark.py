@@ -1014,9 +1014,24 @@ class DenseEmbeddingIndex:
         self.active_backend = "offline_hash"
         self._embed_impl: Callable[[Sequence[str]], List[List[float]]] = offline_sngram_dense_embed_fn
         self._st_model: Any = None
+        self._query_vec_cache: Dict[str, List[float]] = {}
 
         self._configure_backend(embed_fn)
         self.doc_vectors: Dict[str, List[float]] = self._load_or_build_doc_vectors()
+
+    def _post_with_retry(self, url: str, headers: Dict[str, str], payload: Dict[str, Any]) -> requests.Response:
+        last_exc: Optional[Exception] = None
+        for attempt in range(3):
+            try:
+                r = requests.post(url, headers=headers, json=payload, timeout=(15, 60))
+                if r.status_code != 404:
+                    r.raise_for_status()
+                return r
+            except (requests.exceptions.RequestException, RuntimeError, TimeoutError, ConnectionError) as exc:
+                last_exc = exc
+                if attempt < 2:
+                    time.sleep(3 * (attempt + 1))
+        raise last_exc  # type: ignore[misc]
 
     def _ollama_embed(self, texts: Sequence[str]) -> List[List[float]]:
         vectors: List[List[float]] = []
@@ -1029,24 +1044,21 @@ class DenseEmbeddingIndex:
         items = list(texts)
         for i in range(0, len(items), batch_size):
             batch = items[i : i + batch_size]
-            r = requests.post(
+            r = self._post_with_retry(
                 f"{self.base_url}/api/embed",
                 headers=headers,
-                json={"model": self.embed_model, "input": batch},
-                timeout=(15, 60),
+                payload={"model": self.embed_model, "input": batch},
             )
             if r.status_code == 404:
                 for t in batch:
-                    r2 = requests.post(
+                    r2 = self._post_with_retry(
                         f"{self.base_url}/api/embeddings",
                         headers=headers,
-                        json={"model": self.embed_model, "prompt": t},
-                        timeout=(15, 60),
+                        payload={"model": self.embed_model, "prompt": t},
                     )
                     r2.raise_for_status()
                     vectors.append(_l2_normalize(r2.json().get("embedding", [])))
             else:
-                r.raise_for_status()
                 embs = r.json().get("embeddings", [])
                 if len(embs) != len(batch):
                     raise RuntimeError(
@@ -1125,7 +1137,11 @@ class DenseEmbeddingIndex:
     def rank(self, query: str, top_k: int = 10) -> List[Tuple[str, float]]:
         if not self.doc_ids:
             return []
-        q_vec = _l2_normalize(self._embed_impl([query or ""])[0])
+        q_key = query or ""
+        q_vec = self._query_vec_cache.get(q_key)
+        if q_vec is None:
+            q_vec = _l2_normalize(self._embed_impl([q_key])[0])
+            self._query_vec_cache[q_key] = q_vec
         scored: List[Tuple[str, float]] = []
         for did in self.doc_ids:
             d_vec = self.doc_vectors[did]
@@ -2016,12 +2032,23 @@ def run_general_domain_benchmark(
                     if qa_fn is not None:
                         raw_resp = qa_fn(item.question, evidence, method)
                     elif client is not None:
-                        raw_resp = client.generate(
-                            prompt=prompt,
-                            system_prompt=QA_SYSTEM_PROMPT,
-                            num_ctx=6144,
-                            num_predict=qa_num_predict,
-                        )
+                        last_exc: Optional[Exception] = None
+                        for attempt in range(3):
+                            try:
+                                raw_resp = client.generate(
+                                    prompt=prompt,
+                                    system_prompt=QA_SYSTEM_PROMPT,
+                                    num_ctx=6144,
+                                    num_predict=qa_num_predict,
+                                )
+                                last_exc = None
+                                break
+                            except (requests.exceptions.RequestException, RuntimeError, TimeoutError, ConnectionError) as exc:
+                                last_exc = exc
+                                if attempt < 2:
+                                    time.sleep(3 * (attempt + 1))
+                        if last_exc is not None:
+                            raise last_exc
                     else:
                         raise ValueError("Either a Student OllamaClient or qa_fn callback must be provided.")
                     pred_answer, pred_refused = extract_final_answer(raw_resp)
