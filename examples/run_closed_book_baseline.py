@@ -47,6 +47,7 @@ DEFAULT_OLLAMA_MODELS = (
     "4B_Qwen3=qwen3:4b-instruct-2507-q4_K_M,"
     "8B_Qwen3=qwen3:8b,"
     "4B_Gemma3=medgemma1.5:latest,"
+    "15B_Phi4Reasoning=phi4-reasoning:plus,"
     "26B_Gemma2=medgemma2:26b,"
     "30B_Qwen3MoE=qwen3:30b-a3b-instruct-2507-q4_K_M,"
     "32B_NemotronMoE=nemotron-cascade-2:latest,"
@@ -175,7 +176,7 @@ def _generate_gemini_with_retry(
         "contents": [{"role": "user", "parts": [{"text": prompt}]}],
         "generationConfig": {
             "temperature": 0.0,
-            "maxOutputTokens": int(num_predict),
+            "maxOutputTokens": max(1024, int(num_predict)),
         },
     }
     last_exc: Optional[Exception] = None
@@ -183,7 +184,7 @@ def _generate_gemini_with_retry(
         try:
             r = requests.post(url, headers=headers, json=payload, timeout=(15, 60))
             if r.status_code == 429 and attempt < max_attempts - 1:
-                time.sleep(5 * (attempt + 1))
+                time.sleep(5 * (attempt + 1) + 0.5)
                 continue
             r.raise_for_status()
             data = r.json()
