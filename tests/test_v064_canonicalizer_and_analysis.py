@@ -300,3 +300,69 @@ def test_dense_assisted_retriever_preserves_explicit_comparison_entities():
     bridge = retriever.retrieve("What engineering campus is near Silverstone?")
     assert bridge["refused"] is False
     assert {"doc_silverstone", "doc_brackley"}.issubset(set(bridge["retrieved_doc_ids"]))
+
+
+def test_closed_book_prompt_and_scoring_helpers():
+    """Verify closed-book prompt formatting and zero-provenance row scoring offline."""
+    import importlib.util
+    from pathlib import Path
+    from auto_hyperontology.general_domain_benchmark import MultiHopQAItem
+
+    script_path = Path(__file__).resolve().parent.parent / "examples" / "run_closed_book_baseline.py"
+    spec = importlib.util.spec_from_file_location("run_closed_book_baseline", script_path)
+    mod = importlib.util.module_from_spec(spec)
+    assert spec is not None and spec.loader is not None
+    spec.loader.exec_module(mod)
+
+    prompt = mod.build_closed_book_prompt("Who directed Kiss and Tell?")
+    assert "Question: Who directed Kiss and Tell?" in prompt
+    assert "FINAL_ANSWER:" in prompt
+    assert "Evidence:" not in prompt
+
+    in_item = MultiHopQAItem(
+        query_id="Q1",
+        dataset="hotpotqa",
+        question="Who directed Kiss and Tell?",
+        gold_answer="Richard Wallace",
+        question_type="bridge",
+        hop_visibility="Explicit_2Hop",
+        gold_supporting_doc_ids=["doc_a", "doc_b"],
+        gold_supporting_titles=["Kiss and Tell", "Richard Wallace"],
+        scope="IN_SCOPE",
+    )
+    row_in = mod.score_closed_book_row(
+        provider="ollama",
+        model_label="4B_Qwen3",
+        model_name="qwen3:4b-instruct-2507-q4_K_M",
+        item=in_item,
+        raw_response="FINAL_ANSWER: Richard Wallace",
+        prompt_tokens=42,
+        latency_ms=310.5,
+    )
+    assert row_in["em"] == 1.0
+    assert row_in["f1"] == 1.0
+    assert row_in["provenance_hit"] == 0
+    assert row_in["false_refused"] == 0.0
+
+    oos_item = MultiHopQAItem(
+        query_id="OOS1",
+        dataset="hotpotqa",
+        question="What is the fictional password to Vault 999?",
+        gold_answer="REFUSE",
+        question_type="oos",
+        hop_visibility="OOS",
+        gold_supporting_doc_ids=[],
+        gold_supporting_titles=[],
+        scope="OUT_OF_SCOPE",
+    )
+    row_oos = mod.score_closed_book_row(
+        provider="ollama",
+        model_label="4B_Qwen3",
+        model_name="qwen3:4b-instruct-2507-q4_K_M",
+        item=oos_item,
+        raw_response="FINAL_ANSWER: 1234",
+        prompt_tokens=38,
+        latency_ms=250.0,
+    )
+    assert row_oos["oos_refused"] == 0.0
+    assert row_oos["provenance_hit"] == 0
