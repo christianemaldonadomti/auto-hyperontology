@@ -53,7 +53,8 @@ DEFAULT_OLLAMA_MODELS = (
     "26B_Gemma2=medgemma2:26b,"
     "30B_Qwen3MoE=qwen3:30b-a3b-instruct-2507-q4_K_M,"
     "32B_NemotronMoE=nemotron-cascade-2:latest,"
-    "56B_Qwen4Exp=qwen3.8-flash-next:125b-a6b-q4_K_M"
+    "56B_Qwen4Exp=qwen3.8-flash-next:125b-a6b-q4_K_M,"
+    "125B_Ornith15=ornith-1.5:122b-q4_K_M"
 )
 
 CLOSED_BOOK_SYSTEM_PROMPT = (

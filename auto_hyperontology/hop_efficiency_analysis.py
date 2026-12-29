@@ -42,6 +42,7 @@ MODEL_PARAM_REGISTRY: Dict[str, float] = {
     "nemotron-cascade-2:latest": 31.6,
     "qwen4:latest": 35.0,
     "qwen3.8-flash-next:125b-a6b-q4_k_m": 56.4,
+    "ornith-1.5:122b-q4_k_m": 124.6,
 }
 
 _PROPRIETARY_PREFIXES: Tuple[str, ...] = ("gemini", "gpt-", "claude", "o1", "o3")
