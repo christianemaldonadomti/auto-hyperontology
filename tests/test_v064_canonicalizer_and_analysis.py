@@ -231,3 +231,72 @@ def test_hop_and_efficiency_analysis_markdown():
     assert "### Efficiency & Pareto Frontier" in md
     assert "### Hop-Visibility Breakdown (In-Scope)" in md
     assert "`DenseAssisted_v064`" in md
+
+
+def test_dense_assisted_retriever_preserves_explicit_comparison_entities():
+    """Explicitly named comparison entities must not be evicted by a 2-hop neighbor of Entity A."""
+    hyper = Hyperontology(name="ComparisonCoverageTest")
+    # Entity A (Silverstone) connects strongly to a 2-hop neighbor (Brackley)
+    hyper.add_node(HyperNode(id="silverstone", name="Silverstone", domains=["doc_silverstone"]))
+    hyper.add_node(HyperNode(id="brackley", name="Brackley", domains=["doc_brackley"]))
+    hyper.add_node(HyperNode(id="formula_one", name="Formula One", domains=["doc_silverstone", "doc_brackley"]))
+    hyper.add_edge(
+        HyperEdge(
+            id="h_sil_1",
+            nodes=["silverstone", "brackley", "formula_one"],
+            relation_type="StudyRelation",
+            relation="near_headquarters",
+            notes="Silverstone circuit is located near Brackley where a Formula One team headquarters operates.",
+            domain_scope=["doc_silverstone"],
+            provenance={"doc_id": "doc_silverstone"},
+        )
+    )
+    hyper.add_edge(
+        HyperEdge(
+            id="h_brk_1",
+            nodes=["brackley", "formula_one"],
+            relation_type="PropertyCoverage",
+            relation="hosts_team",
+            notes="Brackley hosts a major Formula One engineering campus near Silverstone.",
+            domain_scope=["doc_brackley"],
+            provenance={"doc_id": "doc_brackley"},
+        )
+    )
+    # Entity B (Monza) — parallel comparison target, disconnected from Silverstone/Brackley
+    hyper.add_node(HyperNode(id="monza", name="Monza", domains=["doc_monza"]))
+    hyper.add_node(HyperNode(id="italy", name="Italy", domains=["doc_monza"]))
+    hyper.add_edge(
+        HyperEdge(
+            id="h_monza_1",
+            nodes=["monza", "italy"],
+            relation_type="PropertyCoverage",
+            relation="located_in",
+            notes="Monza is an historic motor racing venue situated in northern Italy.",
+            domain_scope=["doc_monza"],
+            provenance={"doc_id": "doc_monza"},
+        )
+    )
+
+    doc_texts = {
+        "doc_silverstone": "Silverstone: Silverstone is a British motor racing circuit hosting a grand prix event every year near Brackley.",
+        "doc_brackley": "Brackley: Brackley is a market town near Silverstone hosting a grand prix engineering campus and racing headquarters.",
+        "doc_distractor": "Catalunya: A Spanish grand prix racing circuit used for pre-season testing and motorsport events.",
+        "doc_distractor_2": "Spa: A Belgian grand prix racing circuit famous for elevation changes in motorsport events.",
+        "doc_monza": "Monza: Autodromo Nazionale Monza is located in Italy.",
+    }
+    SemanticEntityCanonicalizer(cosine_threshold=0.86).canonicalize(hyper, doc_texts=doc_texts, reindex=True)
+
+    retriever = DenseAssistedHyperOnto2HopRetriever(
+        hyper=hyper,
+        doc_texts=doc_texts,
+        tau_bm25=0.0,
+        max_docs=3,
+    )
+    comp = retriever.retrieve("Which grand prix racing circuit is older, Silverstone or Monza?")
+    assert comp["refused"] is False
+    assert len(comp["retrieved_doc_ids"]) == 3
+    assert {"doc_silverstone", "doc_monza"}.issubset(set(comp["retrieved_doc_ids"]))
+
+    bridge = retriever.retrieve("What engineering campus is near Silverstone?")
+    assert bridge["refused"] is False
+    assert {"doc_silverstone", "doc_brackley"}.issubset(set(bridge["retrieved_doc_ids"]))

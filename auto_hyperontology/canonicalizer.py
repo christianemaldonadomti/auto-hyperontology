@@ -68,6 +68,13 @@ def _norm_surface(text: str) -> str:
     return cleaned
 
 
+def _title_in_query(title_norm: str, q_norm: str) -> bool:
+    """Return True if a canonical normalized document title appears as whole words in the query."""
+    if not title_norm or len(title_norm) < 4:
+        return False
+    return re.search(rf"\b{re.escape(title_norm)}\b", q_norm) is not None
+
+
 def _extract_doc_title(doc_id: str, text: str) -> str:
     """Infer canonical article title from text header or doc_<slug>_<hex> ID."""
     raw_text = str(text or "").strip()
@@ -607,35 +614,79 @@ class DenseAssistedHyperOnto2HopRetriever:
         rrf_ranked = sorted(rrf_scores.items(), key=lambda x: (-x[1], x[0]))
         rrf_pool = dict(rrf_ranked[: self.rrf_pool_k])
 
-        hop1_docs = [did for did, _ in rrf_ranked[: self.hop1_pool_k]]
+        # Query-coverage-aware Hop-1 anchoring: protect distinct explicitly named entities
+        # (e.g. parallel/comparison queries) from eviction by a 2-hop neighbor of Entity A.
+        q_norm = _norm_surface(question)
+        top_cands = list(dict.fromkeys([d for d, _ in dense_50[:15]] + [d for d, _ in rrf_ranked[:15]]))
+        explicit_docs = [
+            d for d in top_cands if _title_in_query(self.doc_title_norms.get(d, ""), q_norm)
+        ]
+        seen_titles: Set[str] = set()
+        distinct_explicit: List[str] = []
+        for d in sorted(explicit_docs, key=lambda x: -dense_scores.get(x, 0.0)):
+            tn = self.doc_title_norms.get(d, "")
+            if tn not in seen_titles:
+                seen_titles.add(tn)
+                distinct_explicit.append(d)
+
+        hop1_docs: List[str] = (
+            list(distinct_explicit[:2])
+            if distinct_explicit
+            else [did for did, _ in rrf_ranked[: self.hop1_pool_k]]
+        )
+        if len(hop1_docs) < self.hop1_pool_k:
+            for did, _ in rrf_ranked:
+                if len(hop1_docs) >= self.hop1_pool_k:
+                    break
+                if did not in hop1_docs:
+                    hop1_docs.append(did)
+
         hop2_ranked, bridge_edges = self._find_hop2_candidates(
             seed_docs=hop1_docs,
             rrf_scores=rrf_pool,
             dense_scores=dense_scores,
         )
 
-        # Assemble up to max_docs=3: anchor Hop-1 (top 1-2 from RRF), promote best graph-bridged Hop-2,
-        # and backfill remaining slot from RRF so recall never drops below the dense/RRF anchor.
+        # Assemble up to max_docs (default 3):
+        # 1. Anchor up to max(1, max_docs - 1) distinct explicitly mentioned docs.
+        # 2. Ensure top-1 RRF anchor is present if room remains.
+        # 3. Inject top-1 canonicalized hypergraph bridge doc not already selected.
+        # 4. Backfill remaining slot(s) from dense_50, then rrf_ranked.
         selected: List[str] = []
-        if hop1_docs:
-            selected.append(hop1_docs[0])
-        if hop2_ranked and len(selected) < self.max_docs:
-            for cand, _ in hop2_ranked:
-                if cand not in selected:
-                    selected.append(cand)
-                    break
+        max_explicit_anchors = max(1, self.max_docs - 1)
+        for d in distinct_explicit[:max_explicit_anchors]:
+            if d not in selected:
+                selected.append(d)
+        if rrf_ranked and rrf_ranked[0][0] not in selected and len(selected) < self.max_docs:
+            selected.append(rrf_ranked[0][0])
+        for cand, _ in hop2_ranked:
+            if len(selected) >= self.max_docs:
+                break
+            if cand not in selected:
+                selected.append(cand)
+                break
+        for d, _ in dense_50:
+            if len(selected) >= self.max_docs:
+                break
+            if d not in selected:
+                selected.append(d)
         for did, _ in rrf_ranked:
             if len(selected) >= self.max_docs:
                 break
             if did not in selected:
                 selected.append(did)
 
+        # Filter bridge edges to those touching at least one selected document (fallback to top edges)
+        selected_set = set(selected)
+        filtered_edges = [e for e in bridge_edges if _node_doc_ids(e) & selected_set]
+        evidence_edges = filtered_edges if filtered_edges else bridge_edges
+
         # Build proof-carrying evidence block
         sections: List[str] = []
-        if bridge_edges:
+        if evidence_edges:
             edge_lines = [
                 f"- [{e.id}] ({e.relation_type}:{e.lf_operator}) {e.relation}: {e.notes}"
-                for e in bridge_edges
+                for e in evidence_edges
             ]
             sections.append("[Canonical Bridge Hyperedges]\n" + "\n".join(edge_lines))
         if include_full_docs:
@@ -645,7 +696,7 @@ class DenseAssistedHyperOnto2HopRetriever:
         return {
             "refused": False,
             "retrieved_doc_ids": selected,
-            "bridge_edges": bridge_edges,
+            "bridge_edges": evidence_edges,
             "evidence": "\n\n".join(sections).strip(),
             "top1_bm25": top1_bm25,
             "hop1_docs": hop1_docs,
