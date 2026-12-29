@@ -17,6 +17,7 @@ Usage:
 from __future__ import annotations
 
 import argparse
+import math
 import os
 import sys
 import time
@@ -41,6 +42,7 @@ from auto_hyperontology.general_domain_benchmark import (
     score_qa_prediction,
     validate_rocm_model_tag,
 )
+from auto_hyperontology.hop_efficiency_analysis import infer_model_params_b
 
 
 DEFAULT_OLLAMA_MODELS = (
@@ -243,6 +245,14 @@ def aggregate_closed_book_summary(
             seed=seed,
         )
         oos_ref_pct = _mean_pct(oos_grp, "oos_refused")
+        all_sw_f1_pct = _w_mean_pct(grp, "f1")
+        params_b = infer_model_params_b(model_name=model_name, tier_label=label)
+        sw_f1_per_param_b = round(all_sw_f1_pct / params_b, 2) if (params_b and params_b > 0.0) else None
+        sw_f1_per_log_param = (
+            round(all_sw_f1_pct / math.log10(params_b + 1.0), 1)
+            if (params_b and params_b > 0.0)
+            else None
+        )
         mean_tok = (sum(float(r["prompt_tokens"]) for r in grp) / float(len(grp))) if grp else 0.0
         mean_ms = (sum(float(r["latency_ms"]) for r in grp) / float(len(grp))) if grp else 0.0
 
@@ -251,14 +261,17 @@ def aggregate_closed_book_summary(
                 "provider": provider,
                 "model_label": label,
                 "model_name": model_name,
+                "params_b": params_b,
                 "n_in_scope": len(in_grp),
                 "n_oos": len(oos_grp),
                 "in_em_pct": _mean_pct(in_grp, "em"),
                 "in_f1_pct": _mean_pct(in_grp, "f1"),
                 "in_sw_f1_pct": _w_mean_pct(in_grp, "f1"),
-                "all_sw_f1_pct": _w_mean_pct(grp, "f1"),
+                "all_sw_f1_pct": all_sw_f1_pct,
                 "all_sw_f1_ci_low_pct": round(all_ci["ci_low"], 1),
                 "all_sw_f1_ci_high_pct": round(all_ci["ci_high"], 1),
+                "sw_f1_per_param_b": sw_f1_per_param_b,
+                "sw_f1_per_log_param": sw_f1_per_log_param,
                 "oos_refusal_pct": oos_ref_pct,
                 "oos_hallucination_pct": round(100.0 - oos_ref_pct, 1),
                 "false_refusal_pct": _mean_pct(in_grp, "false_refused"),
@@ -275,15 +288,18 @@ def aggregate_closed_book_summary(
 def format_closed_book_markdown(summary_rows: Sequence[Dict[str, Any]], dataset: str) -> str:
     lines = [
         f"# Closed-Book (No-RAG) Multi-Family Baseline — {dataset}\n",
-        "| Provider | Label | Model | In EM % | In F1 % | In SW-F1 % | All SW-F1 % (95% CI) | OOS Ref % | OOS Halluc % | False Ref % | Prov Hit % | Mean Tok | Mean ms |",
-        "| :--- | :--- | :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |",
+        "| Provider | Label | Model | Params (B) | In EM % | In F1 % | In SW-F1 % | All SW-F1 % (95% CI) | SW-F1 / B | SW-F1 / log10(B+1) | OOS Ref % | OOS Halluc % | False Ref % | Prov Hit % | Mean Tok | Mean ms |",
+        "| :--- | :--- | :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |",
     ]
     for r in summary_rows:
         ci_str = f"{r['all_sw_f1_pct']:.1f} [{r['all_sw_f1_ci_low_pct']:.1f}, {r['all_sw_f1_ci_high_pct']:.1f}]"
+        p_str = f"{r['params_b']:.1f}" if r.get("params_b") is not None else "—"
+        sp_str = f"{r['sw_f1_per_param_b']:.2f}" if r.get("sw_f1_per_param_b") is not None else "—"
+        sl_str = f"{r['sw_f1_per_log_param']:.1f}" if r.get("sw_f1_per_log_param") is not None else "—"
         lines.append(
-            f"| {r['provider']} | `{r['model_label']}` | `{r['model_name']}` | "
+            f"| {r['provider']} | `{r['model_label']}` | `{r['model_name']}` | {p_str} | "
             f"{r['in_em_pct']:.1f} | {r['in_f1_pct']:.1f} | {r['in_sw_f1_pct']:.1f} | "
-            f"{ci_str} | {r['oos_refusal_pct']:.1f} | {r['oos_hallucination_pct']:.1f} | "
+            f"{ci_str} | {sp_str} | {sl_str} | {r['oos_refusal_pct']:.1f} | {r['oos_hallucination_pct']:.1f} | "
             f"{r['false_refusal_pct']:.1f} | {r['provenance_hit_pct']:.1f} | "
             f"{r['mean_prompt_tokens']:.1f} | {r['mean_latency_ms']:.1f} |"
         )

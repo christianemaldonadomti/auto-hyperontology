@@ -17,9 +17,60 @@ from __future__ import annotations
 
 import csv
 import json
+import math
+import re
 import statistics
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Sequence, Tuple, Union
+
+
+# Verified total parameter counts (in Billions) from Ollama `/api/show` and model cards.
+MODEL_PARAM_REGISTRY: Dict[str, float] = {
+    "qwen2.5:0.5b": 0.5,
+    "0.5b": 0.5,
+    "qwen3:4b-instruct-2507-q4_k_m": 4.0,
+    "4b": 4.0,
+    "medgemma1.5:latest": 4.3,
+    "qwen3:8b": 8.0,
+    "8b": 8.0,
+    "nimble-v3:9b-q4_k_m": 9.0,
+    "phi4-reasoning:plus": 14.7,
+    "medgemma2:26b": 26.0,
+    "26b-30b": 26.0,
+    "qwen3:30b-a3b-instruct-2507-q4_k_m": 30.5,
+    "30b": 30.5,
+    "nemotron-cascade-2:latest": 31.6,
+    "qwen4:latest": 35.0,
+    "qwen3.8-flash-next:125b-a6b-q4_k_m": 56.4,
+}
+
+_PROPRIETARY_PREFIXES: Tuple[str, ...] = ("gemini", "gpt-", "claude", "o1", "o3")
+_PARAM_B_RE = re.compile(r"(\d+(?:\.\d+)?)\s*b\b", flags=re.IGNORECASE)
+
+
+def infer_model_params_b(model_name: str = "", tier_label: str = "") -> Optional[float]:
+    """Return total parameter count in billions for open-weight models, or None for proprietary APIs."""
+    m_low = str(model_name or "").strip().lower()
+    t_low = str(tier_label or "").strip().lower()
+    for candidate in (m_low, t_low):
+        if any(candidate.startswith(pref) for pref in _PROPRIETARY_PREFIXES):
+            return None
+    if m_low in MODEL_PARAM_REGISTRY:
+        return MODEL_PARAM_REGISTRY[m_low]
+    if t_low in MODEL_PARAM_REGISTRY:
+        return MODEL_PARAM_REGISTRY[t_low]
+    for candidate in (m_low, t_low):
+        if not candidate:
+            continue
+        match = _PARAM_B_RE.search(candidate)
+        if match:
+            try:
+                val = float(match.group(1))
+                if val > 0.0:
+                    return val
+            except ValueError:
+                pass
+    return None
 
 
 def _to_float(val: Any, default: float = 0.0) -> float:
@@ -126,11 +177,22 @@ def analyze_hop_and_efficiency(
             if (oos_grp and mean_in_tok > 0.0)
             else 0.0
         )
+        params_b = infer_model_params_b(
+            model_name=str(grp[0].get("student_model", grp[0].get("model_name", ""))),
+            tier_label=tier,
+        )
+        f1_per_param_b = round(all_f1_pct / params_b, 2) if (params_b and params_b > 0.0) else None
+        f1_per_log_param = (
+            round(all_f1_pct / math.log10(params_b + 1.0), 1)
+            if (params_b and params_b > 0.0)
+            else None
+        )
 
         efficiency_rows.append(
             {
                 "student_tier": tier,
                 "method": method,
+                "params_b": params_b,
                 "n_all": len(grp),
                 "n_in": len(in_grp),
                 "n_oos": len(oos_grp),
@@ -142,6 +204,8 @@ def analyze_hop_and_efficiency(
                 "oos_mean_tokens": round(mean_oos_tok, 1),
                 "oos_token_savings_pct": round(oos_savings, 1),
                 "f1_per_1k_tokens": round(f1_per_1k, 1),
+                "f1_per_param_b": f1_per_param_b,
+                "f1_per_log_param": f1_per_log_param,
                 "mean_latency_ms": round(_mean(lats), 1),
                 "median_latency_ms": round(_median(lats), 1),
             }
@@ -178,14 +242,17 @@ def format_hop_efficiency_markdown(
 
     parts.append("### Efficiency & Pareto Frontier")
     parts.append(
-        "| Tier | Method | In F1 % | All F1 % | OOS Ref % | Mean Tok | OOS Savings % | F1 / 1k Tok | Mean ms | Med ms |"
+        "| Tier | Method | Params (B) | In F1 % | All F1 % | OOS Ref % | Mean Tok | OOS Savings % | F1 / 1k Tok | F1 / Param (B) | F1 / log10(B+1) | Mean ms | Med ms |"
     )
-    parts.append("| :--- | :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |")
+    parts.append("| :--- | :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |")
     for r in analysis.get("efficiency", []):
+        p_str = f"{r['params_b']:.1f}" if r.get("params_b") is not None else "—"
+        fpp_str = f"{r['f1_per_param_b']:.2f}" if r.get("f1_per_param_b") is not None else "—"
+        fpl_str = f"{r['f1_per_log_param']:.1f}" if r.get("f1_per_log_param") is not None else "—"
         parts.append(
-            f"| {r['student_tier']} | `{r['method']}` | {r['in_f1_pct']:.1f} | {r['all_f1_pct']:.1f} | "
+            f"| {r['student_tier']} | `{r['method']}` | {p_str} | {r['in_f1_pct']:.1f} | {r['all_f1_pct']:.1f} | "
             f"{r['oos_refusal_pct']:.1f} | {r['mean_prompt_tokens']:.1f} | {r['oos_token_savings_pct']:.1f} | "
-            f"{r['f1_per_1k_tokens']:.1f} | {r['mean_latency_ms']:.1f} | {r['median_latency_ms']:.1f} |"
+            f"{r['f1_per_1k_tokens']:.1f} | {fpp_str} | {fpl_str} | {r['mean_latency_ms']:.1f} | {r['median_latency_ms']:.1f} |"
         )
 
     parts.append("\n### Hop-Visibility Breakdown (In-Scope)")

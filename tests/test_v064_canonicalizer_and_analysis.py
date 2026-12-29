@@ -366,3 +366,62 @@ def test_closed_book_prompt_and_scoring_helpers():
     )
     assert row_oos["oos_refused"] == 0.0
     assert row_oos["provenance_hit"] == 0
+
+
+def test_parameter_efficiency_ratios_and_proprietary_handling():
+    """Verify exact registry lookups, regex fallback, proprietary None handling, and ratio columns."""
+    import math
+    from auto_hyperontology.hop_efficiency_analysis import infer_model_params_b
+
+    assert infer_model_params_b("qwen3:8b") == 8.0
+    assert infer_model_params_b("phi4-reasoning:plus") == 14.7
+    assert infer_model_params_b("qwen3.8-flash-next:125b-a6b-q4_K_M") == 56.4
+    assert infer_model_params_b("gemini-3.1-pro-preview") is None
+    assert infer_model_params_b("gpt-5") is None
+    assert infer_model_params_b("claude-4-sonnet") is None
+    assert infer_model_params_b("gemma4:27b") == 27.0
+
+    rows = [
+        {
+            "student_tier": "8B",
+            "student_model": "qwen3:8b",
+            "method": "HyperOnto_v064",
+            "scope": "IN_SCOPE",
+            "hop_visibility": "Implicit_Bridge_2Hop",
+            "question_type": "bridge",
+            "both_hit": 1,
+            "em": 1,
+            "f1": 0.8,
+            "oos_refused": 0,
+            "prompt_tokens": 350,
+            "latency_ms": 1000.0,
+        },
+        {
+            "student_tier": "Gemini31Pro",
+            "student_model": "gemini-3.1-pro-preview",
+            "method": "ClosedBook",
+            "scope": "IN_SCOPE",
+            "hop_visibility": "Implicit_Bridge_2Hop",
+            "question_type": "bridge",
+            "both_hit": 0,
+            "em": 1,
+            "f1": 0.8,
+            "oos_refused": 0,
+            "prompt_tokens": 48,
+            "latency_ms": 5000.0,
+        },
+    ]
+    analysis = analyze_hop_and_efficiency(rows)
+    by_tier = {r["student_tier"]: r for r in analysis["efficiency"]}
+    assert by_tier["8B"]["params_b"] == 8.0
+    assert by_tier["8B"]["f1_per_param_b"] == 10.0
+    assert by_tier["8B"]["f1_per_log_param"] == round(80.0 / math.log10(9.0), 1)
+    assert by_tier["Gemini31Pro"]["params_b"] is None
+    assert by_tier["Gemini31Pro"]["f1_per_param_b"] is None
+    assert by_tier["Gemini31Pro"]["f1_per_log_param"] is None
+
+    md = format_hop_efficiency_markdown(analysis)
+    assert "Params (B)" in md
+    assert "F1 / Param (B)" in md
+    assert "F1 / log10(B+1)" in md
+    assert "| — |" in md
