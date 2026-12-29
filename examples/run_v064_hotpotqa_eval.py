@@ -140,6 +140,11 @@ def main() -> int:
         default="/home/antigravity/general_domain_runs/hotpotqa_v064_n50",
         help="Output directory for v0.6.4 artifacts.",
     )
+    parser.add_argument(
+        "--dataset",
+        default="hotpotqa",
+        help="Dataset identifier passed to load_hf_multihop_dataset (e.g., hotpotqa, 2wikimultihopqa).",
+    )
     parser.add_argument("--dataset-path", default=None)
     parser.add_argument("--n-questions", type=int, default=50)
     parser.add_argument("--n-oos", type=int, default=20)
@@ -163,7 +168,13 @@ def main() -> int:
     out_dir = Path(args.out_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
 
-    dataset_path = args.dataset_path or str(v063_dir / "hotpotqa_validation_first500.json")
+    ds_key = args.dataset.strip().lower()
+    if args.dataset_path:
+        dataset_path = args.dataset_path
+    elif ds_key in ("hotpotqa", "hotpot_qa"):
+        dataset_path = str(v063_dir / "hotpotqa_validation_first500.json")
+    else:
+        raise ValueError(f"--dataset-path is required when --dataset={args.dataset!r}.")
     v063_graph_path = v063_dir / "hyperonto_general_v063_clean.json"
     v063_dense_cache = v063_dir / "dense_doc_embeddings_v063.json"
     v063_detail_csv = v063_dir / "detailed_general_domain_v063.csv"
@@ -175,9 +186,9 @@ def main() -> int:
     stats_csv = out_dir / "stats_v064_vs_baselines.csv"
     report_md = out_dir / "hop_efficiency_v064_report.md"
 
-    print(f"[v0.6.4] Loading dataset snapshot: {dataset_path}", flush=True)
+    print(f"[v0.6.4] Loading dataset={args.dataset} snapshot: {dataset_path}", flush=True)
     doc_texts, items = load_hf_multihop_dataset(
-        "hotpotqa",
+        args.dataset,
         n_questions=args.n_questions,
         n_oos=args.n_oos,
         max_distractors_per_q=args.max_distractors_per_q,
