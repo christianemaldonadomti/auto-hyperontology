@@ -320,6 +320,8 @@ def main() -> int:
     parser.add_argument("--gemini-models", default="", help="Optional comma-separated Gemini model names.")
     parser.add_argument("--out-dir", required=True)
     parser.add_argument("--qa-num-predict", type=int, default=256)
+    parser.add_argument("--read-timeout", type=int, default=90)
+    parser.add_argument("--skip-on-error", action="store_true")
     parser.add_argument("--checkpoint-every", type=int, default=10)
     parser.add_argument("--no-resume", action="store_true")
     args = parser.parse_args()
@@ -362,48 +364,62 @@ def main() -> int:
             base_url=args.ollama_url,
             model=model_name,
             temperature=0.0,
-            timeout=(20, 90),
+            timeout=(20, int(args.read_timeout)),
         )
-        for item in items:
-            key = ("ollama", label, item.query_id)
-            if key in done_keys:
+        try:
+            for item in items:
+                key = ("ollama", label, item.query_id)
+                if key in done_keys:
+                    continue
+                prompt = build_closed_book_prompt(item.question)
+                prompt_tokens = estimate_bpe_tokens(prompt)
+                t0 = time.perf_counter()
+                raw_resp = _generate_ollama_with_retry(client, prompt, num_predict=args.qa_num_predict)
+                lat_ms = (time.perf_counter() - t0) * 1000.0
+                detailed_rows.append(
+                    score_closed_book_row("ollama", label, model_name, item, raw_resp, prompt_tokens, lat_ms)
+                )
+                done_keys.add(key)
+                since_ckpt += 1
+                if since_ckpt >= max(1, int(args.checkpoint_every)):
+                    atomic_write_csv(detail_csv, detailed_rows, fieldnames=FIELDNAMES)
+                    print(f"[CLOSED-BOOK CKPT] {len(detailed_rows)} / {total_target}", flush=True)
+                    since_ckpt = 0
+        except Exception as exc:
+            atomic_write_csv(detail_csv, detailed_rows, fieldnames=FIELDNAMES)
+            if args.skip_on_error:
+                print(f"[CLOSED-BOOK SKIP] {label} ({model_name}) failed after retries: {exc}", flush=True)
                 continue
-            prompt = build_closed_book_prompt(item.question)
-            prompt_tokens = estimate_bpe_tokens(prompt)
-            t0 = time.perf_counter()
-            raw_resp = _generate_ollama_with_retry(client, prompt, num_predict=args.qa_num_predict)
-            lat_ms = (time.perf_counter() - t0) * 1000.0
-            detailed_rows.append(
-                score_closed_book_row("ollama", label, model_name, item, raw_resp, prompt_tokens, lat_ms)
-            )
-            done_keys.add(key)
-            since_ckpt += 1
-            if since_ckpt >= max(1, int(args.checkpoint_every)):
-                atomic_write_csv(detail_csv, detailed_rows, fieldnames=FIELDNAMES)
-                print(f"[CLOSED-BOOK CKPT] {len(detailed_rows)} / {total_target}", flush=True)
-                since_ckpt = 0
+            raise
 
     for label, model_name in gemini_specs:
-        for item in items:
-            key = ("gemini", label, item.query_id)
-            if key in done_keys:
+        try:
+            for item in items:
+                key = ("gemini", label, item.query_id)
+                if key in done_keys:
+                    continue
+                prompt = build_closed_book_prompt(item.question)
+                prompt_tokens = estimate_bpe_tokens(prompt)
+                t0 = time.perf_counter()
+                raw_resp = _generate_gemini_with_retry(
+                    model_name, prompt, api_key=gemini_key, num_predict=args.qa_num_predict
+                )
+                lat_ms = (time.perf_counter() - t0) * 1000.0
+                detailed_rows.append(
+                    score_closed_book_row("gemini", label, model_name, item, raw_resp, prompt_tokens, lat_ms)
+                )
+                done_keys.add(key)
+                since_ckpt += 1
+                if since_ckpt >= max(1, int(args.checkpoint_every)):
+                    atomic_write_csv(detail_csv, detailed_rows, fieldnames=FIELDNAMES)
+                    print(f"[CLOSED-BOOK CKPT] {len(detailed_rows)} / {total_target}", flush=True)
+                    since_ckpt = 0
+        except Exception as exc:
+            atomic_write_csv(detail_csv, detailed_rows, fieldnames=FIELDNAMES)
+            if args.skip_on_error:
+                print(f"[CLOSED-BOOK SKIP] {label} ({model_name}) failed after retries: {exc}", flush=True)
                 continue
-            prompt = build_closed_book_prompt(item.question)
-            prompt_tokens = estimate_bpe_tokens(prompt)
-            t0 = time.perf_counter()
-            raw_resp = _generate_gemini_with_retry(
-                model_name, prompt, api_key=gemini_key, num_predict=args.qa_num_predict
-            )
-            lat_ms = (time.perf_counter() - t0) * 1000.0
-            detailed_rows.append(
-                score_closed_book_row("gemini", label, model_name, item, raw_resp, prompt_tokens, lat_ms)
-            )
-            done_keys.add(key)
-            since_ckpt += 1
-            if since_ckpt >= max(1, int(args.checkpoint_every)):
-                atomic_write_csv(detail_csv, detailed_rows, fieldnames=FIELDNAMES)
-                print(f"[CLOSED-BOOK CKPT] {len(detailed_rows)} / {total_target}", flush=True)
-                since_ckpt = 0
+            raise
 
     atomic_write_csv(detail_csv, detailed_rows, fieldnames=FIELDNAMES)
     summary_rows = aggregate_closed_book_summary(detailed_rows, items, n_bootstrap=2000, seed=args.seed)
