@@ -39,6 +39,7 @@ MODEL_PARAM_REGISTRY: Dict[str, float] = {
     "26b-30b": 26.0,
     "qwen3:30b-a3b-instruct-2507-q4_k_m": 30.5,
     "30b": 30.5,
+    "gemma4:31b": 30.7,
     "nemotron-cascade-2:latest": 31.6,
     "qwen4:latest": 35.0,
     "qwen3.8-flash-next:125b-a6b-q4_k_m": 56.4,
