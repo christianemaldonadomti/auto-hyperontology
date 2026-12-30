@@ -146,6 +146,7 @@ def _generate_ollama_with_retry(
     prompt: str,
     num_predict: int,
     max_attempts: int = 3,
+    extra_options: Optional[Dict[str, Any]] = None,
 ) -> str:
     last_exc: Optional[Exception] = None
     for attempt in range(max_attempts):
@@ -155,6 +156,7 @@ def _generate_ollama_with_retry(
                 system_prompt=CLOSED_BOOK_SYSTEM_PROMPT,
                 num_ctx=max(6144, int(num_predict) + 1024),
                 num_predict=num_predict,
+                extra_options=extra_options,
             )
         except (requests.exceptions.RequestException, RuntimeError, TimeoutError, ConnectionError) as exc:
             last_exc = exc
@@ -321,6 +323,9 @@ def main() -> int:
     parser.add_argument("--gemini-models", default="", help="Optional comma-separated Gemini model names.")
     parser.add_argument("--out-dir", required=True)
     parser.add_argument("--qa-num-predict", type=int, default=256)
+    parser.add_argument("--temperature", type=float, default=0.0)
+    parser.add_argument("--top-p", type=float, default=None)
+    parser.add_argument("--repeat-penalty", type=float, default=None)
     parser.add_argument("--read-timeout", type=int, default=90)
     parser.add_argument("--skip-on-error", action="store_true")
     parser.add_argument("--checkpoint-every", type=int, default=10)
@@ -357,6 +362,15 @@ def main() -> int:
             done_keys.add((str(raw["provider"]), str(raw["model_label"]), str(raw["query_id"])))
     print(f"[CLOSED-BOOK] Resuming from {len(detailed_rows)} existing row(s).", flush=True)
 
+    ollama_extra_options: Dict[str, Any] = {}
+    if args.top_p is not None:
+        ollama_extra_options["top_p"] = float(args.top_p)
+    if args.repeat_penalty is not None:
+        ollama_extra_options["repeat_penalty"] = float(args.repeat_penalty)
+    if float(args.temperature) > 0.0:
+        ollama_extra_options["seed"] = int(args.seed)
+    extra_opts_arg: Optional[Dict[str, Any]] = ollama_extra_options or None
+
     total_target = (len(ollama_specs) + len(gemini_specs)) * len(items)
     since_ckpt = 0
 
@@ -364,7 +378,7 @@ def main() -> int:
         client = OllamaClient(
             base_url=args.ollama_url,
             model=model_name,
-            temperature=0.0,
+            temperature=float(args.temperature),
             timeout=(20, int(args.read_timeout)),
         )
         try:
@@ -375,7 +389,12 @@ def main() -> int:
                 prompt = build_closed_book_prompt(item.question)
                 prompt_tokens = estimate_bpe_tokens(prompt)
                 t0 = time.perf_counter()
-                raw_resp = _generate_ollama_with_retry(client, prompt, num_predict=args.qa_num_predict)
+                raw_resp = _generate_ollama_with_retry(
+                    client,
+                    prompt,
+                    num_predict=args.qa_num_predict,
+                    extra_options=extra_opts_arg,
+                )
                 lat_ms = (time.perf_counter() - t0) * 1000.0
                 detailed_rows.append(
                     score_closed_book_row("ollama", label, model_name, item, raw_resp, prompt_tokens, lat_ms)
